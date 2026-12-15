@@ -25,7 +25,7 @@ TMPKEY=$(mktemp)
 
 log()  { printf '[install] %s\n' "$*"; }
 warn() { printf '[提醒] %s\n' "$*"; }
-die()  { printf '[错误] %s\n' "$*" >&2; exit 1; }
+die()  { printf '[错误] %s\n' "$*"; exit 1; }
 
 rollback_sshd() {
   if [ "$CHANGED" -ne 1 ] || [ "$SSH_OK" -eq 1 ]; then return 0; fi
@@ -51,8 +51,8 @@ rollback_sshd() {
     || service ssh restart 2>/dev/null || service sshd restart 2>/dev/null || true
   warn "已回滚，备份在 $BACKUP_DIR"
 }
-fail() { printf '[错误] %s\n' "$*" >&2; rollback_sshd; exit 1; }
-trap 'echo "[错误] 第 $LINENO 行失败：$BASH_COMMAND" >&2' ERR
+fail() { printf '[错误] %s\n' "$*"; rollback_sshd; exit 1; }
+trap 'echo "[错误] 第 $LINENO 行失败：$BASH_COMMAND"' ERR
 trap 'rc=$?; rm -f "$TMPKEY"; if [ $rc -ne 0 ] && [ "$DONE" -eq 0 ]; then rollback_sshd; fi' EXIT
 
 # ---------- 0. 前置检查 ----------
@@ -261,7 +261,7 @@ write_jail() {
   chmod 644 "$JAIL_FILE"
 }
 write_jail "$BANACTION"
-fail2ban-client -t >/dev/null 2>&1 || fail "fail2ban 配置校验失败，未重启任何服务"
+fail2ban-client -t || fail "fail2ban 配置校验失败，未重启任何服务"
 log "fail2ban 配置校验通过：$FINDTIME 内失败 $MAXRETRY 次，封禁 $BANTIME（端口 $SSH_PORT）"
 
 # ---------- 6. 重启 sshd 并验证新端口真在监听 ----------
