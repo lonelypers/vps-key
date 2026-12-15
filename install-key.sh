@@ -373,24 +373,13 @@ DONE=1
 SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
 echo
 echo "================ 完成 ================"
-echo "SSH 端口：${OLD_PORTS:-22} -> $SSH_PORT（已验证在监听）"
-echo "登录方式：仅密钥，密码登录已关（公钥 $KEY_FP）"
-if [ "$F2B_OK" -eq 1 ]; then
-  echo "fail2ban：$F2B_STATE，已启用；$FINDTIME 内登录失败 $MAXRETRY 次，封禁该 IP $BANTIME"
-  echo "          封禁方式 ${BANACTION:-默认}，白名单 127.0.0.1/8、::1、100.64.0.0/10（Tailscale）"
-else
-  echo "fail2ban：$F2B_STATE，但启动失败，防护未生效（见上方排查命令）"
-fi
 echo "1. 已开启密钥登录，关闭密码登录"
 echo "2. SSH 端口已改为 $SSH_PORT"
 echo "3. fail2ban 已开启：3 次失败封禁 3 小时"
-echo "4. BBR 已开启，时区已改为上海时间"
-echo "本地防火墙：$FW_NOTE"
-echo "修改前备份：$BACKUP_DIR"
+echo "4. BBR 已开启"
+echo "5. 时区已改为上海时间"
 echo "--------------------------------------"
-echo "提醒 1：先别关当前窗口，新开一个窗口测试：ssh -p $SSH_PORT root@${SERVER_IP:-<服务器IP>}"
-echo "提醒 2：云厂商安全组脚本改不了，务必手动放行 $SSH_PORT；测试成功后把安全组的 22 关掉"
-echo "提醒 3：自己连续输错 $MAXRETRY 次也会被封 $BANTIME（走 Tailscale 不受影响）"
-echo "回滚方法：cp -a $BACKUP_DIR/sshd_config /etc/ssh/sshd_config 后重启 ssh 服务"
+echo "提醒：新开窗口 ssh -p $SSH_PORT root@${SERVER_IP:-<IP>} 测试成功后再关当前窗口"
+echo "提醒：云安全组放行 $SSH_PORT，测试后关 22"
 echo "======================================"
 [ "$F2B_OK" -eq 1 ] || exit 1
