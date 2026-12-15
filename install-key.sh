@@ -213,7 +213,6 @@ echo "7. 垃圾文件已清理"
 apt-get autoremove -y -qq 2>/dev/null || true
 apt-get clean 2>/dev/null || true
 journalctl --vacuum-time=7d >/dev/null 2>&1 || true
-rm -rf /var/lib/apt/lists/* /tmp/* 2>/dev/null || true
 echo "8. 已开放端口："
 printf '   %-8s %-8s %s\n' PROTO PORT SERVICE
 ss -tulnp 2>/dev/null | awk 'NR>1 {n=split($5,a,":"); svc=$7; gsub(/.*\("/,"",svc); gsub(/".*/,"",svc); printf "   %-8s %-8s %s\n", $1, a[n], svc}' | sort -u || true
