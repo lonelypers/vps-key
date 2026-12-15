@@ -387,6 +387,10 @@ timedatectl set-timezone Asia/Shanghai 2>/dev/null || ln -sf /usr/share/zoneinfo
 modprobe tcp_bbr 2>/dev/null || true
 printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n' > /etc/sysctl.d/99-bbr.conf
 sysctl -p /etc/sysctl.d/99-bbr.conf >/dev/null 2>&1 || true
+if command -v apt-get >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq && apt-get install -y -qq xz-utils openssl gawk file wget curl unzip || true
+fi
 DONE=1
 SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
 echo
@@ -396,6 +400,7 @@ echo "2. SSH 端口已改为 $SSH_PORT"
 echo "3. fail2ban 已开启：3 次失败封禁 3 小时"
 echo "4. BBR 已开启"
 echo "5. 时区已改为上海时间"
+echo "6. 常用工具已安装"
 echo "--------------------------------------"
 echo "提醒：新开窗口 ssh -p $SSH_PORT root@${SERVER_IP:-<IP>} 测试成功后再关当前窗口"
 echo "提醒：云安全组放行 $SSH_PORT，测试后关 22"
