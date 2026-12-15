@@ -46,5 +46,13 @@ systemctl restart fail2ban
 systemctl restart ssh 2>/dev/null || systemctl restart sshd
 sleep 2
 fail2ban-client status sshd >/dev/null && echo "fail2ban 已防护端口 $SSH_PORT：3 次失败封 3 小时"
+timedatectl set-timezone Asia/Shanghai 2>/dev/null || ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+if ! sysctl net.ipv4.tcp_congestion_control 2>/dev/null | grep -q bbr; then
+  modprobe tcp_bbr 2>/dev/null || true
+  grep -qx 'net.core.default_qdisc=fq' /etc/sysctl.conf || echo 'net.core.default_qdisc=fq' >> /etc/sysctl.conf
+  grep -qx 'net.ipv4.tcp_congestion_control=bbr' /etc/sysctl.conf || echo 'net.ipv4.tcp_congestion_control=bbr' >> /etc/sysctl.conf
+  sysctl -p >/dev/null 2>&1 || true
+fi
+echo "时区：$(date +%Z)；拥塞控制：$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
 echo "完成：SSH 端口 $SSH_PORT，密钥登录，密码登录已关。"
 echo "提醒：先别关当前窗口，新开窗口用 ssh -p $SSH_PORT root@<IP> 测试成功后再关；云厂商安全组记得放行 $SSH_PORT。"
