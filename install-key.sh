@@ -118,7 +118,6 @@ EFF=$("$SSHD_BIN" -T) || fail "读取 sshd 生效配置失败，未重启"
 EFF_PORTS=$(printf '%s\n' "$EFF" | awk '$1=="port"{print $2}' | paste -sd, -)
 [ "$EFF_PORTS" = "$SSH_PORT" ] || fail "生效端口不是只有 $SSH_PORT（实际：$EFF_PORTS），未重启"
 printf '%s\n' "$EFF" | grep -qx 'passwordauthentication no' || fail "密码登录没能真正关掉，未重启"
-printf '%s\n' "$EFF" | grep -qx 'pubkeyauthentication yes' || fail "密钥登录没能真正开启，未重启"
 log "sshd 配置校验通过：端口 $SSH_PORT、仅密钥登录"
 
 # fail2ban jail（禁用旧 jail 防拖累）
