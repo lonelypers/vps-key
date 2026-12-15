@@ -16,6 +16,7 @@ warn() { printf '[提醒] %s\n' "$*"; }
 die()  { printf '[错误] %s\n' "$*"; exit 1; }
 rollback_sshd() {
   [ "$CHANGED" -eq 1 ] && [ "$SSH_OK" -eq 0 ] || return 0
+  CHANGED=0
   warn "正在回滚 SSH 配置到修改前状态..."
   cp -a "$BACKUP_DIR/sshd_config" /etc/ssh/sshd_config 2>/dev/null || true
   rm -rf /etc/ssh/sshd_config.d
@@ -203,13 +204,14 @@ echo
 echo "================ 完成 ================"
 echo "1. 已开启密钥登录，关闭密码登录"
 echo "2. SSH 端口已改为 $SSH_PORT"
-echo "3. fail2ban 已开启：3 次失败封禁 3 小时"
+if [ "$F2B_OK" -eq 1 ]; then echo "3. fail2ban 已开启：3 次失败封禁 3 小时"
+else echo "3. fail2ban 没能启动，封禁防护未生效"; fi
 echo "4. BBR 已开启"
 echo "5. 时区已改为上海时间"
 echo "6. 常用工具已安装"
 echo "7. 已开放端口："
 printf '   %-6s %-8s %s\n' 协议 端口 服务
-ss -tulnp 2>/dev/null | awk 'NR>1 {n=split($5,a,":"); svc=$7; gsub(/.*\(\"/,"",svc); gsub(/".*/,"",svc); printf "   %-6s %-8s %s\n", $1, a[n], svc}' | sort -u || true
+ss -tulnp 2>/dev/null | awk 'NR>1 {n=split($5,a,":"); svc=$7; gsub(/.*\("/,"",svc); gsub(/".*/,"",svc); printf "   %-6s %-8s %s\n", $1, a[n], svc}' | sort -u || true
 echo "--------------------------------------"
 echo "提醒：新开窗口 ssh -p $SSH_PORT root@${SERVER_IP:-<IP>} 测试成功后再关当前窗口"
 echo "提醒：云安全组放行 $SSH_PORT，测试后关 22"
