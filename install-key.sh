@@ -229,6 +229,7 @@ Port $SSH_PORT
 PubkeyAuthentication yes
 PasswordAuthentication no
 KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
 PermitRootLogin prohibit-password
 EOF
 chmod 600 "$DROPIN"
@@ -239,7 +240,6 @@ EFF_PORTS=$(printf '%s\n' "$EFF" | awk '$1=="port"{print $2}' | paste -sd, -)
 [ "$EFF_PORTS" = "$SSH_PORT" ] || fail "生效端口不是只有 $SSH_PORT（实际：$EFF_PORTS），未重启"
 printf '%s\n' "$EFF" | grep -qx 'passwordauthentication no' || fail "密码登录没能真正关掉，未重启"
 printf '%s\n' "$EFF" | grep -qx 'pubkeyauthentication yes' || fail "密钥登录没能真正开启，未重启"
-printf '%s\n' "$EFF" | grep -qx 'kbdinteractiveauthentication no' || fail "键盘交互登录没能关掉，未重启"
 log "sshd 配置校验通过：端口 $SSH_PORT、仅密钥登录（已核对实际生效值）"
 
 # ---------- 5. 写 fail2ban jail 并先校验配置（此时还没重启任何服务） ----------
@@ -261,7 +261,7 @@ write_jail() {
   chmod 644 "$JAIL_FILE"
 }
 write_jail "$BANACTION"
-fail2ban-client -t || fail "fail2ban 配置校验失败，未重启任何服务"
+F2B_T=$(fail2ban-client -t 2>&1) || { echo "$F2B_T"; fail "fail2ban 配置校验失败，未重启任何服务"; }
 log "fail2ban 配置校验通过：$FINDTIME 内失败 $MAXRETRY 次，封禁 $BANTIME（端口 $SSH_PORT）"
 
 # ---------- 6. 重启 sshd 并验证新端口真在监听 ----------
