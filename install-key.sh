@@ -231,6 +231,7 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 ChallengeResponseAuthentication no
 PermitRootLogin prohibit-password
+AuthenticationMethods publickey
 EOF
 chmod 600 "$DROPIN"
 
@@ -260,6 +261,11 @@ write_jail() {
   } > "$JAIL_FILE"
   chmod 644 "$JAIL_FILE"
 }
+for jf in /etc/fail2ban/jail.d/*.local /etc/fail2ban/jail.local; do
+  [ -e "$jf" ] || continue
+  [ "$jf" = "$JAIL_FILE" ] && continue
+  sed -i -E 's/^[[:space:]]*enabled[[:space:]]*=.*/enabled = false/' "$jf" 2>/dev/null || true
+done
 write_jail "$BANACTION"
 F2B_T=$(fail2ban-client -t 2>&1) || { echo "$F2B_T"; fail "fail2ban 配置校验失败，未重启任何服务"; }
 log "fail2ban 配置校验通过：$FINDTIME 内失败 $MAXRETRY 次，封禁 $BANTIME（端口 $SSH_PORT）"
@@ -341,7 +347,12 @@ if ! start_fail2ban; then
   if [ -n "$ALT" ]; then
     warn "fail2ban 用 $BANACTION 没起来，自动换 $ALT 重试..."
     BANACTION=$ALT
-    write_jail "$BANACTION"
+    for jf in /etc/fail2ban/jail.d/*.local /etc/fail2ban/jail.local; do
+  [ -e "$jf" ] || continue
+  [ "$jf" = "$JAIL_FILE" ] && continue
+  sed -i -E 's/^[[:space:]]*enabled[[:space:]]*=.*/enabled = false/' "$jf" 2>/dev/null || true
+done
+write_jail "$BANACTION"
     start_fail2ban || true
   fi
 fi
