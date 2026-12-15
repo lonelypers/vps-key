@@ -52,6 +52,7 @@ rollback_sshd() {
   warn "已回滚，备份在 $BACKUP_DIR"
 }
 fail() { printf '[错误] %s\n' "$*" >&2; rollback_sshd; exit 1; }
+trap 'echo "[错误] 第 $LINENO 行失败：$BASH_COMMAND" >&2' ERR
 trap 'rc=$?; rm -f "$TMPKEY"; if [ $rc -ne 0 ] && [ "$DONE" -eq 0 ]; then rollback_sshd; fi' EXIT
 
 # ---------- 0. 前置检查 ----------
