@@ -258,6 +258,12 @@ write_jail() {
     # 本机 + Tailscale 网段永不封禁，防止把自己封了
     echo "ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10"
     if [ -n "$1" ]; then echo "banaction = $1"; fi
+    echo ""
+    echo "[ssh-iptables]"
+    echo "enabled = false"
+    echo ""
+    echo "[veryssl.com-cc]"
+    echo "enabled = false"
   } > "$JAIL_FILE"
   chmod 644 "$JAIL_FILE"
 }
