@@ -209,7 +209,12 @@ else echo "3. fail2ban 没能启动，封禁防护未生效"; fi
 echo "4. BBR 已开启"
 echo "5. 时区已改为上海时间"
 echo "6. 常用工具已安装"
-echo "7. 已开放端口："
+echo "7. 垃圾文件已清理"
+apt-get autoremove -y -qq 2>/dev/null || true
+apt-get clean 2>/dev/null || true
+journalctl --vacuum-time=7d >/dev/null 2>&1 || true
+rm -rf /var/lib/apt/lists/* /tmp/* 2>/dev/null || true
+echo "8. 已开放端口："
 printf '   %-8s %-8s %s\n' PROTO PORT SERVICE
 ss -tulnp 2>/dev/null | awk 'NR>1 {n=split($5,a,":"); svc=$7; gsub(/.*\("/,"",svc); gsub(/".*/,"",svc); printf "   %-8s %-8s %s\n", $1, a[n], svc}' | sort -u || true
 echo "--------------------------------------"
