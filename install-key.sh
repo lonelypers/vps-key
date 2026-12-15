@@ -208,6 +208,8 @@ echo "3. fail2ban 已开启：3 次失败封禁 3 小时"
 echo "4. BBR 已开启"
 echo "5. 时区已改为上海时间"
 echo "6. 常用工具已安装"
+echo "7. 已开放端口："
+ss -tulnp 2>/dev/null | awk 'NR>1 {print "   " $1, $5, $7}' | sort -u || true
 echo "--------------------------------------"
 echo "提醒：新开窗口 ssh -p $SSH_PORT root@${SERVER_IP:-<IP>} 测试成功后再关当前窗口"
 echo "提醒：云安全组放行 $SSH_PORT，测试后关 22"
