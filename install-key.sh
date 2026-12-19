@@ -9,7 +9,8 @@ DROPIN=/etc/ssh/sshd_config.d/00-00-key-only.conf
 JAIL_FILE=/etc/fail2ban/jail.d/zz-sshd.local
 SOCKET_OVERRIDE=/etc/systemd/system/ssh.socket.d/override.conf
 BACKUP_DIR=/root/ssh-hardening-backup-$(date +%Y%m%d%H%M%S)
-CHANGED=0 SSH_OK=0 SOCKET_CHANGED=0 JAIL_EXISTED=0 DONE=0
+CHANGED=0 SSH_OK=0 SOCKET_CHANGED=0 JAIL_EXISTED=0 DONE=0 SOCKET_EXISTED=0 JAILS_BACKED=0
+EXPECTED_FP='SHA256:ecIxlzMUQIPmg0d/Ad/btLrf/u+ADromIJiAomCfwjw'
 TMPKEY=$(mktemp)
 log()  { printf '[install] %s\n' "$*"; }
 warn() { printf '[提醒] %s\n' "$*"; }
@@ -24,8 +25,15 @@ rollback_sshd() {
   else mkdir -p /etc/ssh/sshd_config.d; fi
   if [ "$JAIL_EXISTED" -eq 1 ]; then cp -a "$BACKUP_DIR/zz-sshd.local" "$JAIL_FILE" 2>/dev/null || true
   else rm -f "$JAIL_FILE"; fi
+  if [ -d "$BACKUP_DIR/fail2ban-jails" ]; then
+    rm -f /etc/fail2ban/jail.d/*.local /etc/fail2ban/jail.local
+    cp -a "$BACKUP_DIR/fail2ban-jails/." /etc/fail2ban/ 2>/dev/null || true
+    systemctl restart fail2ban 2>/dev/null || true
+  fi
   if [ "$SOCKET_CHANGED" -eq 1 ]; then
-    rm -f "$SOCKET_OVERRIDE"; systemctl daemon-reload 2>/dev/null || true
+    if [ "$SOCKET_EXISTED" -eq 1 ]; then cp -a "$BACKUP_DIR/ssh-socket-override.conf" "$SOCKET_OVERRIDE" 2>/dev/null || true
+    else rm -f "$SOCKET_OVERRIDE"; fi
+    systemctl daemon-reload 2>/dev/null || true
     systemctl restart ssh.socket 2>/dev/null || true
   fi
   systemctl restart ssh 2>/dev/null || true
@@ -51,6 +59,7 @@ else apt-get update -qq && apt-get install -y -qq curl && curl -fsSL --retry 3 "
 grep -qE '^ssh-ed25519 [A-Za-z0-9+/=]+( .*)?$' "$TMPKEY" || die "公钥格式不对，退出（未做任何修改）"
 ssh-keygen -lf "$TMPKEY" >/dev/null || die "公钥校验失败，退出（未做任何修改）"
 KEY_FP=$(ssh-keygen -lf "$TMPKEY" | awk '{print $2}')
+[ "$KEY_FP" = "$EXPECTED_FP" ] || die "公钥指纹不符（实际 $KEY_FP），退出（未做任何修改）"
 install -d -m 700 /root/.ssh; touch /root/.ssh/authorized_keys; chmod 600 /root/.ssh/authorized_keys
 cp -a /root/.ssh/authorized_keys "$BACKUP_DIR/authorized_keys"
 if [ -s /root/.ssh/authorized_keys ] && [ -n "$(tail -c1 /root/.ssh/authorized_keys)" ]; then echo >> /root/.ssh/authorized_keys; fi
@@ -118,7 +127,9 @@ chmod 600 "$DROPIN"
 EFF=$("$SSHD_BIN" -T) || fail "读取 sshd 生效配置失败，未重启"
 EFF_PORTS=$(printf '%s\n' "$EFF" | awk '$1=="port"{print $2}' | paste -sd, -)
 [ "$EFF_PORTS" = "$SSH_PORT" ] || fail "生效端口不是只有 $SSH_PORT（实际：$EFF_PORTS），未重启"
-printf '%s\n' "$EFF" | grep -qx 'passwordauthentication no' || fail "密码登录没能真正关掉，未重启"
+for kv in 'passwordauthentication no' 'pubkeyauthentication yes' 'kbdinteractiveauthentication no' 'permitrootlogin without-password' 'authenticationmethods publickey'; do
+  printf '%s\n' "$EFF" | grep -qx "$kv" || fail "生效配置不对：$kv，未重启"
+done
 log "sshd 配置校验通过：端口 $SSH_PORT、仅密钥登录"
 
 # fail2ban jail（禁用旧 jail 防拖累）
@@ -136,6 +147,11 @@ write_jail() {
   chmod 644 "$JAIL_FILE"
 }
 disable_old_jails() {
+  if [ "$JAILS_BACKED" -eq 0 ]; then
+    JAILS_BACKED=1; mkdir -p "$BACKUP_DIR/fail2ban-jails/jail.d"
+    for jf in /etc/fail2ban/jail.d/*.local; do [ -e "$jf" ] && cp -a "$jf" "$BACKUP_DIR/fail2ban-jails/jail.d/" || true; done
+    [ -e /etc/fail2ban/jail.local ] && cp -a /etc/fail2ban/jail.local "$BACKUP_DIR/fail2ban-jails/" || true
+  fi
   for jf in /etc/fail2ban/jail.d/*.local /etc/fail2ban/jail.local; do
     [ -e "$jf" ] && [ "$jf" != "$JAIL_FILE" ] && sed -i -E 's/^[[:space:]]*enabled[[:space:]]*=.*/enabled = false/' "$jf" 2>/dev/null || true
   done
@@ -147,6 +163,7 @@ log "fail2ban 配置校验通过：10m 内失败 3 次，封禁 3h（端口 $SSH
 # 重启 sshd 并验证监听（Ubuntu socket 激活单独处理）
 if systemctl is-enabled ssh.socket >/dev/null 2>&1 || systemctl is-active --quiet ssh.socket 2>/dev/null; then
   mkdir -p "$(dirname "$SOCKET_OVERRIDE")"
+  if [ -f "$SOCKET_OVERRIDE" ]; then SOCKET_EXISTED=1; cp -a "$SOCKET_OVERRIDE" "$BACKUP_DIR/ssh-socket-override.conf"; fi
   printf '[Socket]\nListenStream=\nListenStream=%s\n' "$SSH_PORT" > "$SOCKET_OVERRIDE"
   SOCKET_CHANGED=1
   systemctl daemon-reload || fail "systemd daemon-reload 失败"
@@ -155,9 +172,9 @@ if systemctl is-enabled ssh.socket >/dev/null 2>&1 || systemctl is-active --quie
 else
   systemctl restart ssh || fail "sshd 重启失败"
 fi
-listening() { ss -tln 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$1\$"; }
+listening() { ss -tln 2>/dev/null | awk -v p="$1" 'NR>1{a=$4;n=split(a,x,":");h=substr(a,1,length(a)-length(x[n])-1);gsub(/^\[|\]$/,"",h);if(x[n]==p && h!~/^127\./ && h!="::1")f=1}END{exit !f}'; }
 for _ in 1 2 3 4 5 6 7 8 9 10; do listening "$SSH_PORT" && break; sleep 1; done
-listening "$SSH_PORT" || fail "重启后 $SSH_PORT 没在监听"
+listening "$SSH_PORT" || fail "重启后 $SSH_PORT 没在对外地址监听"
 SSH_OK=1
 log "sshd 已在 $SSH_PORT 监听（当前会话不会断开）"
 
@@ -189,10 +206,7 @@ else
 fi
 
 # 收尾
-if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -qi '^Status: active'; then
-  ufw --force delete allow 22/tcp >/dev/null 2>&1 || true
-  ufw --force delete allow OpenSSH >/dev/null 2>&1 || true
-fi
+# ufw 的 22 先保留：新端口实测登录成功后再手动关，防关门外
 timedatectl set-timezone Asia/Shanghai 2>/dev/null || ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
 # 时间自动同步（NTP）：已有 chrony 用 chrony，否则 systemd-timesyncd，装不上再试 chrony。
 # 失败只提醒、不回滚 SSH（时间不准不该把加固成果推翻）。
@@ -211,12 +225,22 @@ elif apt_install chrony >/dev/null 2>&1 && systemctl enable --now chrony >/dev/n
   chronyc makestep >/dev/null 2>&1 || true
   NTP_OK=1
 fi
-if [ "$NTP_OK" -eq 1 ]; then log "时间自动同步已开启（开机自启）"
+NTP_SYNC=0
+if [ "$NTP_OK" -eq 1 ]; then
+  for _ in 1 2 3 4 5; do
+    [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)" = yes ] && { NTP_SYNC=1; break; }
+    chronyc tracking 2>/dev/null | grep -q 'Leap status.*Normal' && { NTP_SYNC=1; break; }
+    sleep 1
+  done
+fi
+if [ "$NTP_SYNC" -eq 1 ]; then log "时间自动同步已开启且已同步"
+elif [ "$NTP_OK" -eq 1 ]; then warn "时间自动同步已开启，但还没同步上（稍等再查 timedatectl status）"
 else warn "时间自动同步没开启，系统时间可能慢慢漂移，手动查：timedatectl status"; fi
 modprobe tcp_bbr 2>/dev/null || true
 printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n' > /etc/sysctl.d/99-bbr.conf
 sysctl -p /etc/sysctl.d/99-bbr.conf >/dev/null 2>&1 || true
-BBR_OK=0; [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" = "bbr" ] && BBR_OK=1
+BBR_OK=0
+[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" = bbr ] && [ "$(sysctl -n net.core.default_qdisc 2>/dev/null || true)" = fq ] && BBR_OK=1
 apt_install xz-utils openssl gawk file wget curl unzip || true
 TOOLS_OK=1; for c in xz openssl gawk file wget curl unzip; do command -v "$c" >/dev/null || TOOLS_OK=0; done
 DONE=1
@@ -234,14 +258,15 @@ echo "2. SSH 端口已改为 $SSH_PORT"
 if [ "$F2B_OK" -eq 1 ]; then echo "3. fail2ban 已开启：3 次失败封禁 3 小时"
 else echo "3. fail2ban 没能启动，封禁防护未生效"; fi
 if [ "$BBR_OK" -eq 1 ]; then echo "4. BBR 已开启"; else echo "4. BBR 没开启（内核可能不支持）"; fi
-if [ "$NTP_OK" -eq 1 ]; then echo "5. 时区已改为上海时间，时间自动同步已开启"
+if [ "$NTP_SYNC" -eq 1 ]; then echo "5. 时区已改为上海时间，时间自动同步已开启且已同步"
+elif [ "$NTP_OK" -eq 1 ]; then echo "5. 时区已改为上海时间，时间自动同步已开启但未同步"
 else echo "5. 时区已改为上海时间，时间自动同步没开启（见上方提醒）"; fi
 if [ "$TOOLS_OK" -eq 1 ]; then echo "6. 常用工具已安装"; else echo "6. 常用工具没装全"; fi
 apt-get autoremove -y -qq >/dev/null 2>&1 || true
 apt-get clean >/dev/null 2>&1 || true
 journalctl --vacuum-time=7d >/dev/null 2>&1 || true
 echo "7. 垃圾文件已清理"
-echo "8. 已开放端口（对外=外网可连，对内=仅本机/内网）："
+echo "8. 已开放端口（对外=监听对外地址，仍可能被防火墙/安全组挡住；对内=仅本机/内网）："
 for SCOPE in 对外 对内; do
   echo "   【${SCOPE}】"
   printf '   %-8s %-8s %s\n' PROTO PORT SERVICE
@@ -264,7 +289,8 @@ for SCOPE in 对外 对内; do
   if [ -n "$ROWS" ]; then printf '%s\n' "$ROWS"; else echo "   （无）"; fi
 done
 echo "--------------------------------------"
-echo "提醒：新开窗口 ssh -p $SSH_PORT root@${SERVER_IP:-<IP>} 测试成功后再关当前窗口"
-echo "提醒：云安全组放行 $SSH_PORT，测试后关 22"
+case "$SERVER_IP" in *:*) SSH_HOST="[$SERVER_IP]";; *) SSH_HOST="${SERVER_IP:-<IP>}";; esac
+echo "提醒：新开窗口 ssh -p $SSH_PORT root@$SSH_HOST 测试成功后再关当前窗口"
+echo "提醒：云安全组放行 $SSH_PORT，测试成功后关 22（ufw: ufw delete allow 22/tcp）"
 echo "======================================"
 [ "$F2B_OK" -eq 1 ] || exit 1
