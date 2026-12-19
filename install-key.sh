@@ -218,7 +218,12 @@ printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n' > /etc
 sysctl -p /etc/sysctl.d/99-bbr.conf >/dev/null 2>&1 || true
 apt_install xz-utils openssl gawk file wget curl unzip || true
 DONE=1
-SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+SERVER_IP=""
+for U in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
+  SERVER_IP=$(curl -fsS -m 5 "$U" 2>/dev/null | tr -d ' \r\n' || true)
+  case "$SERVER_IP" in *[!0-9.]*|"") SERVER_IP="" ;; *) break ;; esac
+done
+[ -n "$SERVER_IP" ] || SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
 echo
 echo "================ 完成 ================"
 echo "1. 已开启密钥登录，关闭密码登录"
