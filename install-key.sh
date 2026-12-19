@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一键（Debian/Ubuntu，root）：装公钥+关密码+SSH改55554+fail2ban(3次封3小时)+BBR+上海时区+时间自动同步+常用工具+清垃圾+关无用服务+虚拟内存
+# 一键（Debian/Ubuntu，root）：装公钥→虚拟内存+关无用服务(先腾资源)→关密码+SSH改55554+fail2ban(3次封3小时)→上海时区+时间同步+BBR+常用工具→清垃圾
 # 用法：curl -fsSL https://raw.githubusercontent.com/lonelypers/vps-key/main/install-key.sh | bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
@@ -74,6 +74,58 @@ if [ -s /root/.ssh/authorized_keys ] && [ -n "$(tail -c1 /root/.ssh/authorized_k
 if grep -qF "$(awk '{print $2}' "$TMPKEY")" /root/.ssh/authorized_keys; then log "公钥已存在，跳过写入（$KEY_FP）"
 else cat "$TMPKEY" >> /root/.ssh/authorized_keys; log "公钥已写入 /root/.ssh/authorized_keys（$KEY_FP）"; fi
 
+# 先腾资源再装东西：清 apt 缓存给 swap 让硬盘空间；小内存机先有 swap 才扛得住后面的 apt 安装；
+# 关无用服务释放内存，且 unattended-upgrades 不再抢 apt 锁
+apt-get clean >/dev/null 2>&1 || true
+# 虚拟内存（swap）：内存≤1G 设 1G、≤2G 设 2G、>2G 不设；已有够用不重复设；
+# 硬盘须留出 swap 之外至少 512M 空闲，不够则降一档或跳过；失败不影响已完成的加固
+MEM_KB=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
+SWAP_KB=$(awk 'NR>1{s+=$3}END{print s+0}' /proc/swaps 2>/dev/null || echo 0)
+TARGET_G=0
+if [ "$MEM_KB" -le 1048576 ]; then TARGET_G=1
+elif [ "$MEM_KB" -le 2097152 ]; then TARGET_G=2; fi
+if [ "$TARGET_G" -eq 0 ]; then
+  SWAP_MSG="虚拟内存：内存大于 2G，不设置"
+elif [ "$SWAP_KB" -ge $((TARGET_G * 1048576 - 65536)) ]; then
+  SWAP_MSG="虚拟内存：已有约 ${TARGET_G}G，够用，不重复设置"
+else
+  NEED_MB=$(( (TARGET_G * 1048576 - SWAP_KB + 1023) / 1024 ))
+  NEED_MB=$(( (NEED_MB + 255) / 256 * 256 ))
+  FREE_KB=$(df -Pk / | awk 'NR==2{print $4}')
+  FSTYPE=$(df -PT / | awk 'NR==2{print $2}')
+  if [ "$FREE_KB" -lt $((NEED_MB * 1024 + 524288)) ] && [ "$NEED_MB" -gt 1024 ] && [ "$FREE_KB" -ge 1572864 ]; then
+    NEED_MB=1024
+  fi
+  SWAP_FILE=""
+  for f in /swapfile /swapfile2 /swapfile3; do [ -e "$f" ] || { SWAP_FILE=$f; break; }; done
+  if [ "$FREE_KB" -lt $((NEED_MB * 1024 + 524288)) ]; then
+    SWAP_MSG="虚拟内存：硬盘空闲不足（需 ${NEED_MB}M + 预留 512M），跳过"
+  elif [ "$FSTYPE" = btrfs ] || [ "$FSTYPE" = overlay ]; then
+    SWAP_MSG="虚拟内存：根文件系统是 $FSTYPE，不适合 swapfile，跳过"
+  elif [ -z "$SWAP_FILE" ]; then
+    SWAP_MSG="虚拟内存：/swapfile 等文件已存在但未启用，跳过（手动检查）"
+  elif { fallocate -l "${NEED_MB}M" "$SWAP_FILE" 2>/dev/null || dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$NEED_MB" status=none 2>/dev/null; } \
+       && chmod 600 "$SWAP_FILE" && mkswap "$SWAP_FILE" >/dev/null 2>&1 && swapon "$SWAP_FILE" 2>/dev/null; then
+    grep -qE "^${SWAP_FILE}[[:space:]]" /etc/fstab 2>/dev/null || echo "$SWAP_FILE none swap sw 0 0" >> /etc/fstab
+    SWAP_MSG="虚拟内存：已设置 ${NEED_MB}M（$SWAP_FILE，重启自动启用）"
+  else
+    rm -f "$SWAP_FILE"
+    SWAP_MSG="虚拟内存：设置失败，已清理，不影响其他加固"
+  fi
+fi
+log "$SWAP_MSG"
+# 关日常用不到的服务（禁用开机自启+立即停；不存在的跳过；失败不影响已完成的加固）
+# 不动：ssh/fail2ban/网络/DNS/时间同步/日志/cron 等必需服务
+DISABLED_SVC=""
+for svc in unattended-upgrades qemu-guest-agent getty@tty1 serial-getty@ttyS0 cups cups-browsed bluetooth ModemManager avahi-daemon; do
+  if systemctl cat "$svc" >/dev/null 2>&1; then
+    if systemctl disable --now "$svc" >/dev/null 2>&1; then DISABLED_SVC="$DISABLED_SVC $svc"; fi
+  fi
+done
+if [ -n "$DISABLED_SVC" ]; then SVC_MSG="无用服务已关闭（重启不自启）：$DISABLED_SVC"
+else SVC_MSG="无用服务：无可关闭的"; fi
+log "$SVC_MSG"
+
 # fail2ban：已装直接用，没装自动装（装失败则停，SSH 不动）
 BACKEND=auto
 # auth.log 存在但没日志服务在写时改读 systemd 日志，否则 fail2ban 读到的是旧日志、封不了人
@@ -84,6 +136,7 @@ if command -v fail2ban-client >/dev/null; then
 else
   log "未检测到 fail2ban，正在自动安装..."
   EXTRA=""; if [ "$BACKEND" = systemd ] && ! has_systemd_py; then EXTRA=python3-systemd; fi
+  command -v iptables >/dev/null || command -v nft >/dev/null || EXTRA="$EXTRA iptables"
   apt_install fail2ban $EXTRA || die "fail2ban 安装失败。SSH 未改动"
   log "fail2ban 安装完成"
 fi
@@ -94,7 +147,6 @@ fi
 BANACTION=""
 if command -v iptables >/dev/null; then BANACTION=iptables-multiport
 elif command -v nft >/dev/null; then BANACTION=nftables-multiport
-elif apt_install iptables >/dev/null 2>&1; then BANACTION=iptables-multiport
 else warn "iptables 没装上，fail2ban 将用默认封禁动作"; fi
 
 # ufw 放行新端口
@@ -214,6 +266,7 @@ else
   F2B_OK=0; warn "fail2ban 没能启动，SSH 已生效但封禁防护未生效"
   warn "排查：systemctl status fail2ban / journalctl -u fail2ban -n 50"
 fi
+DONE=1  # 核心加固已生效，后续步骤失败不回滚
 
 # 收尾
 # ufw 的 22 先保留：新端口实测登录成功后再手动关，防关门外
@@ -253,7 +306,10 @@ BBR_OK=0
 [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" = bbr ] && [ "$(sysctl -n net.core.default_qdisc 2>/dev/null || true)" = fq ] && BBR_OK=1
 apt_install xz-utils openssl gawk file wget curl unzip || true
 TOOLS_OK=1; for c in xz openssl gawk file wget curl unzip; do command -v "$c" >/dev/null || TOOLS_OK=0; done
-DONE=1
+# 清垃圾放最后：所有 apt 安装都做完了再清，清完不再产生新缓存
+apt-get autoremove -y -qq >/dev/null 2>&1 || true
+apt-get clean >/dev/null 2>&1 || true
+journalctl --vacuum-time=7d >/dev/null 2>&1 || true
 # 备份只留最近 3 份，防越积越多（当前这份在内）
 ls -dt /root/ssh-hardening-backup-* 2>/dev/null | tail -n +4 | while read -r old; do rm -rf "$old"; done || true
 SERVER_IP=""
@@ -277,61 +333,14 @@ echo "1. 已开启密钥登录，关闭密码登录"
 echo "2. SSH 端口已改为 $SSH_PORT"
 if [ "$F2B_OK" -eq 1 ]; then echo "3. fail2ban 已开启：3 次失败封禁 3 小时"
 else echo "3. fail2ban 没能启动，封禁防护未生效"; fi
-if [ "$BBR_OK" -eq 1 ]; then echo "4. BBR 已开启"; else echo "4. BBR 没开启（内核可能不支持）"; fi
-if [ "$NTP_SYNC" -eq 1 ]; then echo "5. 时区已改为上海时间，时间自动同步已开启且已同步"
-elif [ "$NTP_OK" -eq 1 ]; then echo "5. 时区已改为上海时间，时间自动同步已开启但未同步"
-else echo "5. 时区已改为上海时间，时间自动同步没开启（见上方提醒）"; fi
-if [ "$TOOLS_OK" -eq 1 ]; then echo "6. 常用工具已安装"; else echo "6. 常用工具没装全"; fi
-apt-get autoremove -y -qq >/dev/null 2>&1 || true
-apt-get clean >/dev/null 2>&1 || true
-journalctl --vacuum-time=7d >/dev/null 2>&1 || true
-echo "7. 垃圾文件已清理"
-# 关日常用不到的服务（禁用开机自启+立即停；不存在的跳过；失败不影响已完成的加固）
-# 不动：ssh/fail2ban/网络/DNS/时间同步/日志/cron 等必需服务
-DISABLED_SVC=""
-for svc in unattended-upgrades qemu-guest-agent getty@tty1 serial-getty@ttyS0 cups cups-browsed bluetooth ModemManager avahi-daemon; do
-  if systemctl cat "$svc" >/dev/null 2>&1; then
-    if systemctl disable --now "$svc" >/dev/null 2>&1; then DISABLED_SVC="$DISABLED_SVC $svc"; fi
-  fi
-done
-if [ -n "$DISABLED_SVC" ]; then echo "8. 无用服务已关闭（重启不自启）：$DISABLED_SVC"
-else echo "8. 无用服务：无可关闭的"; fi
-# 虚拟内存（swap）：内存≤1G 设 1G、≤2G 设 2G、>2G 不设；已有够用不重复设；
-# 硬盘须留出 swap 之外至少 512M 空闲，不够则降一档或跳过；失败不影响已完成的加固
-MEM_KB=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
-SWAP_KB=$(awk 'NR>1{s+=$3}END{print s+0}' /proc/swaps 2>/dev/null || echo 0)
-TARGET_G=0
-if [ "$MEM_KB" -le 1048576 ]; then TARGET_G=1
-elif [ "$MEM_KB" -le 2097152 ]; then TARGET_G=2; fi
-if [ "$TARGET_G" -eq 0 ]; then
-  echo "9. 虚拟内存：内存大于 2G，不设置"
-elif [ "$SWAP_KB" -ge $((TARGET_G * 1048576 - 65536)) ]; then
-  echo "9. 虚拟内存：已有约 ${TARGET_G}G，够用，不重复设置"
-else
-  NEED_MB=$(( (TARGET_G * 1048576 - SWAP_KB + 1023) / 1024 ))
-  NEED_MB=$(( (NEED_MB + 255) / 256 * 256 ))
-  FREE_KB=$(df -Pk / | awk 'NR==2{print $4}')
-  FSTYPE=$(df -PT / | awk 'NR==2{print $2}')
-  if [ "$FREE_KB" -lt $((NEED_MB * 1024 + 524288)) ] && [ "$NEED_MB" -gt 1024 ] && [ "$FREE_KB" -ge 1572864 ]; then
-    NEED_MB=1024
-  fi
-  SWAP_FILE=""
-  for f in /swapfile /swapfile2 /swapfile3; do [ -e "$f" ] || { SWAP_FILE=$f; break; }; done
-  if [ "$FREE_KB" -lt $((NEED_MB * 1024 + 524288)) ]; then
-    echo "9. 虚拟内存：硬盘空闲不足（需 ${NEED_MB}M + 预留 512M），跳过"
-  elif [ "$FSTYPE" = btrfs ] || [ "$FSTYPE" = overlay ]; then
-    echo "9. 虚拟内存：根文件系统是 $FSTYPE，不适合 swapfile，跳过"
-  elif [ -z "$SWAP_FILE" ]; then
-    echo "9. 虚拟内存：/swapfile 等文件已存在但未启用，跳过（手动检查）"
-  elif { fallocate -l "${NEED_MB}M" "$SWAP_FILE" 2>/dev/null || dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$NEED_MB" status=none 2>/dev/null; } \
-       && chmod 600 "$SWAP_FILE" && mkswap "$SWAP_FILE" >/dev/null 2>&1 && swapon "$SWAP_FILE" 2>/dev/null; then
-    grep -qE "^${SWAP_FILE}[[:space:]]" /etc/fstab 2>/dev/null || echo "$SWAP_FILE none swap sw 0 0" >> /etc/fstab
-    echo "9. 虚拟内存：已设置 ${NEED_MB}M（$SWAP_FILE，重启自动启用）"
-  else
-    rm -f "$SWAP_FILE"
-    echo "9. 虚拟内存：设置失败，已清理，不影响其他加固"
-  fi
-fi
+echo "4. $SWAP_MSG"
+echo "5. $SVC_MSG"
+if [ "$NTP_SYNC" -eq 1 ]; then echo "6. 时区已改为上海时间，时间自动同步已开启且已同步"
+elif [ "$NTP_OK" -eq 1 ]; then echo "6. 时区已改为上海时间，时间自动同步已开启但未同步"
+else echo "6. 时区已改为上海时间，时间自动同步没开启（见上方提醒）"; fi
+if [ "$BBR_OK" -eq 1 ]; then echo "7. BBR 已开启"; else echo "7. BBR 没开启（内核可能不支持）"; fi
+if [ "$TOOLS_OK" -eq 1 ]; then echo "8. 常用工具已安装"; else echo "8. 常用工具没装全"; fi
+echo "9. 垃圾文件已清理"
 echo "10. 已开放端口（对外=监听对外地址，仍可能被防火墙/安全组挡住；对内=仅本机/内网）："
 for SCOPE in 对外 对内; do
   echo "   【${SCOPE}】"
