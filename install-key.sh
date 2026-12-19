@@ -115,13 +115,22 @@ else
 fi
 log "$SWAP_MSG"
 # 关日常用不到的服务（禁用开机自启+立即停；不存在的跳过；失败不影响已完成的加固）
-# 不动：ssh/fail2ban/网络/DNS/时间同步/日志/cron 等必需服务
+# 不动：ssh/fail2ban/网络/时间同步/日志/cron 等必需服务；systemd-resolved 本体保留（DNS 要用），只关它的 LLMNR（5355 端口，局域网名称广播，VPS 用不到）
 DISABLED_SVC=""
 for svc in unattended-upgrades qemu-guest-agent getty@tty1 serial-getty@ttyS0 cups cups-browsed bluetooth ModemManager avahi-daemon; do
   if systemctl cat "$svc" >/dev/null 2>&1; then
     if systemctl disable --now "$svc" >/dev/null 2>&1; then DISABLED_SVC="$DISABLED_SVC $svc"; fi
   fi
 done
+if systemctl cat systemd-resolved >/dev/null 2>&1; then
+  if [ "$(cat /etc/systemd/resolved.conf.d/no-llmnr.conf 2>/dev/null)" != "$(printf '[Resolve]\nLLMNR=no')" ]; then
+    if install -d /etc/systemd/resolved.conf.d 2>/dev/null \
+       && printf '[Resolve]\nLLMNR=no\n' > /etc/systemd/resolved.conf.d/no-llmnr.conf 2>/dev/null \
+       && { ! systemctl is-active --quiet systemd-resolved 2>/dev/null || systemctl restart systemd-resolved >/dev/null 2>&1; }; then
+      DISABLED_SVC="$DISABLED_SVC LLMNR(5355)"
+    fi
+  fi
+fi
 if [ -n "$DISABLED_SVC" ]; then SVC_MSG="无用服务已关闭（重启不自启）：$DISABLED_SVC"
 else SVC_MSG="无用服务：无可关闭的"; fi
 log "$SVC_MSG"
