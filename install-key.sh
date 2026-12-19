@@ -233,9 +233,20 @@ echo "7. 垃圾文件已清理"
 apt-get autoremove -y -qq >/dev/null 2>&1 || true
 apt-get clean >/dev/null 2>&1 || true
 journalctl --vacuum-time=7d >/dev/null 2>&1 || true
-echo "8. 已开放端口："
-printf '   %-8s %-8s %s\n' PROTO PORT SERVICE
-ss -tulnp 2>/dev/null | awk 'NR>1 {n=split($5,a,":"); svc=$7; gsub(/.*\("/,"",svc); gsub(/".*/,"",svc); printf "   %-8s %-8s %s\n", $1, a[n], svc}' | sort -u || true
+echo "8. 已开放端口（对外=外网可连，对内=仅本机）："
+for SCOPE in 对外 对内; do
+  echo "   【${SCOPE}】"
+  printf '   %-8s %-8s %s\n' PROTO PORT SERVICE
+  ROWS=$(ss -tulnp 2>/dev/null | awk -v scope="$SCOPE" 'NR>1 {
+    addr=$5; n=split(addr,a,":"); port=a[n];
+    host=substr(addr,1,length(addr)-length(port)-1); gsub(/^\[|\]$/,"",host);
+    inner = (host ~ /^127\./ || host == "::1") ? "对内" : "对外";
+    if (inner != scope) next;
+    svc=$7; gsub(/.*\("/,"",svc); gsub(/".*/,"",svc);
+    printf "   %-8s %-8s %s\n", $1, port, svc
+  }' | sort -u)
+  if [ -n "$ROWS" ]; then printf '%s\n' "$ROWS"; else echo "   （无）"; fi
+done
 echo "--------------------------------------"
 echo "提醒：新开窗口 ssh -p $SSH_PORT root@${SERVER_IP:-<IP>} 测试成功后再关当前窗口"
 echo "提醒：云安全组放行 $SSH_PORT，测试后关 22"
