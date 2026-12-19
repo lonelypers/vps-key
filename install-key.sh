@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一键（Debian/Ubuntu，root）：装公钥+关密码+SSH改55554+fail2ban(3次封3小时)+BBR+上海时区+时间自动同步+常用工具+清垃圾+关无用服务
+# 一键（Debian/Ubuntu，root）：装公钥+关密码+SSH改55554+fail2ban(3次封3小时)+BBR+上海时区+时间自动同步+常用工具+清垃圾+关无用服务+虚拟内存
 # 用法：curl -fsSL https://raw.githubusercontent.com/lonelypers/vps-key/main/install-key.sh | bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
@@ -296,7 +296,43 @@ for svc in unattended-upgrades qemu-guest-agent getty@tty1 serial-getty@ttyS0 cu
 done
 if [ -n "$DISABLED_SVC" ]; then echo "8. 无用服务已关闭（重启不自启）：$DISABLED_SVC"
 else echo "8. 无用服务：无可关闭的"; fi
-echo "9. 已开放端口（对外=监听对外地址，仍可能被防火墙/安全组挡住；对内=仅本机/内网）："
+# 虚拟内存（swap）：内存≤1G 设 1G、≤2G 设 2G、>2G 不设；已有够用不重复设；
+# 硬盘须留出 swap 之外至少 512M 空闲，不够则降一档或跳过；失败不影响已完成的加固
+MEM_KB=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
+SWAP_KB=$(awk 'NR>1{s+=$3}END{print s+0}' /proc/swaps 2>/dev/null || echo 0)
+TARGET_G=0
+if [ "$MEM_KB" -le 1048576 ]; then TARGET_G=1
+elif [ "$MEM_KB" -le 2097152 ]; then TARGET_G=2; fi
+if [ "$TARGET_G" -eq 0 ]; then
+  echo "9. 虚拟内存：内存大于 2G，不设置"
+elif [ "$SWAP_KB" -ge $((TARGET_G * 1048576 - 65536)) ]; then
+  echo "9. 虚拟内存：已有约 ${TARGET_G}G，够用，不重复设置"
+else
+  NEED_MB=$(( (TARGET_G * 1048576 - SWAP_KB + 1023) / 1024 ))
+  NEED_MB=$(( (NEED_MB + 255) / 256 * 256 ))
+  FREE_KB=$(df -Pk / | awk 'NR==2{print $4}')
+  FSTYPE=$(df -PT / | awk 'NR==2{print $2}')
+  if [ "$FREE_KB" -lt $((NEED_MB * 1024 + 524288)) ] && [ "$NEED_MB" -gt 1024 ] && [ "$FREE_KB" -ge 1572864 ]; then
+    NEED_MB=1024
+  fi
+  SWAP_FILE=""
+  for f in /swapfile /swapfile2 /swapfile3; do [ -e "$f" ] || { SWAP_FILE=$f; break; }; done
+  if [ "$FREE_KB" -lt $((NEED_MB * 1024 + 524288)) ]; then
+    echo "9. 虚拟内存：硬盘空闲不足（需 ${NEED_MB}M + 预留 512M），跳过"
+  elif [ "$FSTYPE" = btrfs ] || [ "$FSTYPE" = overlay ]; then
+    echo "9. 虚拟内存：根文件系统是 $FSTYPE，不适合 swapfile，跳过"
+  elif [ -z "$SWAP_FILE" ]; then
+    echo "9. 虚拟内存：/swapfile 等文件已存在但未启用，跳过（手动检查）"
+  elif { fallocate -l "${NEED_MB}M" "$SWAP_FILE" 2>/dev/null || dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$NEED_MB" status=none 2>/dev/null; } \
+       && chmod 600 "$SWAP_FILE" && mkswap "$SWAP_FILE" >/dev/null 2>&1 && swapon "$SWAP_FILE" 2>/dev/null; then
+    grep -qE "^${SWAP_FILE}[[:space:]]" /etc/fstab 2>/dev/null || echo "$SWAP_FILE none swap sw 0 0" >> /etc/fstab
+    echo "9. 虚拟内存：已设置 ${NEED_MB}M（$SWAP_FILE，重启自动启用）"
+  else
+    rm -f "$SWAP_FILE"
+    echo "9. 虚拟内存：设置失败，已清理，不影响其他加固"
+  fi
+fi
+echo "10. 已开放端口（对外=监听对外地址，仍可能被防火墙/安全组挡住；对内=仅本机/内网）："
 for SCOPE in 对外 对内; do
   echo "   【${SCOPE}】"
   printf '   %-8s %-8s %s\n' PROTO PORT SERVICE
