@@ -53,6 +53,21 @@ apt_install() {
   apt-get install -y -qq -o DPkg::Lock::Timeout=120 "$@" </dev/null
 }
 command -v ss >/dev/null || apt_install iproute2 >/dev/null 2>&1 || die "没找到 ss 且 iproute2 装不上，未做任何修改"
+# dpkg 中断状态会让后面所有 apt 安装失败，先修好（没有中断则跳过）
+if [ -n "$(dpkg --audit 2>/dev/null)" ]; then
+  warn "dpkg 有中断的安装，正在修复..."
+  dpkg --configure -a </dev/null >/dev/null 2>&1 || warn "dpkg 修复没完全成功，后面装包失败先查 dpkg --audit"
+fi
+# 时间太偏会让 curl/apt 的 https 证书校验失败：先用现成的 NTP 服务校时（装新 NTP 的事放后面）
+timedatectl set-timezone Asia/Shanghai 2>/dev/null || ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+if systemctl is-active --quiet chrony 2>/dev/null || systemctl is-active --quiet chronyd 2>/dev/null; then
+  chronyc makestep >/dev/null 2>&1 || true
+elif systemctl is-active --quiet ntp 2>/dev/null || systemctl is-active --quiet openntpd 2>/dev/null; then
+  : # 已有其他 NTP 服务在跑，不再启用 timesyncd 防冲突
+elif systemctl cat systemd-timesyncd >/dev/null 2>&1; then
+  systemctl enable --now systemd-timesyncd >/dev/null 2>&1 || true
+  timedatectl set-ntp true >/dev/null 2>&1 || true
+fi
 SSHD_BIN=/usr/sbin/sshd
 [ -x "$SSHD_BIN" ] || die "没找到 sshd，先装 openssh-server 再跑"
 [ -f /etc/ssh/sshd_config ] || die "没找到 /etc/ssh/sshd_config"
@@ -74,17 +89,28 @@ chage -m 0 -M 99999 -I -1 -E -1 root 2>/dev/null || true
 command -v faillock >/dev/null 2>&1 && faillock --user root --reset >/dev/null 2>&1 || true
 ROOT_SHELL=$(getent passwd root | cut -d: -f7)
 case "$ROOT_SHELL" in */nologin|*/false|"") [ -x /bin/bash ] && usermod -s /bin/bash root 2>/dev/null || true;; esac
-chmod go-w /root 2>/dev/null || true
-install -d -m 700 /root/.ssh; touch /root/.ssh/authorized_keys; chmod 600 /root/.ssh/authorized_keys
-chown root:root /root/.ssh /root/.ssh/authorized_keys 2>/dev/null || true
-cp -a /root/.ssh/authorized_keys "$BACKUP_DIR/authorized_keys"
-if [ -s /root/.ssh/authorized_keys ] && [ -n "$(tail -c1 /root/.ssh/authorized_keys)" ]; then echo >> /root/.ssh/authorized_keys; fi
-if awk -v k="$(awk '{print $2}' "$TMPKEY")" '$1=="ssh-ed25519" && $2==k{f=1}END{exit !f}' /root/.ssh/authorized_keys; then log "公钥已存在，跳过写入（$KEY_FP）"
-else cat "$TMPKEY" >> /root/.ssh/authorized_keys; log "公钥已写入 /root/.ssh/authorized_keys（$KEY_FP）"; fi
+# root 家目录不一定是 /root：钥匙要装到 passwd 里写的家目录，AuthorizedKeysFile 是相对家目录的
+ROOT_HOME=$(getent passwd root | cut -d: -f6); [ -n "$ROOT_HOME" ] || ROOT_HOME=/root
+[ -L "$ROOT_HOME/.ssh" ] && warn "$ROOT_HOME/.ssh 是软链接，登录异常先查它指向哪"
+[ -L "$ROOT_HOME/.ssh/authorized_keys" ] && warn "authorized_keys 是软链接，登录异常先查它指向哪"
+mkdir -p "$ROOT_HOME" 2>/dev/null || true
+chown root:root "$ROOT_HOME" 2>/dev/null || true
+chmod go-w "$ROOT_HOME" 2>/dev/null || true
+install -d -m 700 "$ROOT_HOME/.ssh"; touch "$ROOT_HOME/.ssh/authorized_keys"; chmod 600 "$ROOT_HOME/.ssh/authorized_keys"
+chown root:root "$ROOT_HOME/.ssh" "$ROOT_HOME/.ssh/authorized_keys" 2>/dev/null || true
+cp -a "$ROOT_HOME/.ssh/authorized_keys" "$BACKUP_DIR/authorized_keys"
+if [ -s "$ROOT_HOME/.ssh/authorized_keys" ] && [ -n "$(tail -c1 "$ROOT_HOME/.ssh/authorized_keys")" ]; then echo >> "$ROOT_HOME/.ssh/authorized_keys"; fi
+if awk -v k="$(awk '{print $2}' "$TMPKEY")" '$1=="ssh-ed25519" && $2==k{f=1}END{exit !f}' "$ROOT_HOME/.ssh/authorized_keys"; then log "公钥已存在，跳过写入（$KEY_FP）"
+else cat "$TMPKEY" >> "$ROOT_HOME/.ssh/authorized_keys"; log "公钥已写入 $ROOT_HOME/.ssh/authorized_keys（$KEY_FP）"; fi
+OTHER_KEYS=$(awk -v k="$(awk '{print $2}' "$TMPKEY")" '$1 ~ /^(ssh-|ecdsa-|sk-)/ && $2!=k{c++}END{print c+0}' "$ROOT_HOME/.ssh/authorized_keys")
+[ "$OTHER_KEYS" -gt 0 ] && warn "authorized_keys 里还有 $OTHER_KEYS 把其他钥匙也能登录，不认识的请手动删"
 
 # 先腾资源再装东西：清 apt 缓存给 swap 让硬盘空间；小内存机先有 swap 才扛得住后面的 apt 安装；
 # 关无用服务释放内存，且 unattended-upgrades 不再抢 apt 锁
 apt-get clean >/dev/null 2>&1 || true
+# 日志先封顶+瘦身：journal 默认能涨到硬盘 10%，先腾出来再算 swap 空间
+install -d /etc/systemd/journald.conf.d 2>/dev/null && printf '[Journal]\nSystemMaxUse=100M\nRuntimeMaxUse=50M\n' > /etc/systemd/journald.conf.d/99-size.conf 2>/dev/null || true
+journalctl --vacuum-size=100M >/dev/null 2>&1 || true
 # 虚拟内存（swap）：内存≤1G 设 1G、≤2G 设 2G、>2G 不设；已有够用不重复设；
 # 硬盘须留出 swap 之外至少 512M 空闲，不够则降一档或跳过；失败不影响已完成的加固
 MEM_KB=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
@@ -121,6 +147,16 @@ else
     SWAP_MSG="虚拟内存：设置失败，已清理，不影响其他加固"
   fi
 fi
+# 已有 swap 若没写进 fstab，重启就没了：补上（分区用 UUID，文件用路径）
+awk 'NR>1{print $1}' /proc/swaps 2>/dev/null | while read -r sw; do
+  case "$sw" in
+    /dev/*)
+      SW_UUID=$(blkid -s UUID -o value "$sw" 2>/dev/null || true)
+      if [ -n "$SW_UUID" ]; then grep -qE "^UUID=${SW_UUID}[[:space:]]" /etc/fstab 2>/dev/null || echo "UUID=$SW_UUID none swap sw 0 0" >> /etc/fstab
+      else grep -qE "^${sw}[[:space:]]" /etc/fstab 2>/dev/null || echo "$sw none swap sw 0 0" >> /etc/fstab; fi ;;
+    /*) grep -qE "^${sw}[[:space:]]" /etc/fstab 2>/dev/null || echo "$sw none swap sw 0 0" >> /etc/fstab ;;
+  esac
+done || true
 log "$SWAP_MSG"
 # 关日常用不到的服务（禁用开机自启+立即停；不存在的跳过；失败不影响已完成的加固）
 # 不动：ssh/fail2ban/网络/时间同步/日志/cron 等必需服务；getty/serial-getty 保留（SSH 出事时靠控制台救援，不能关）；
@@ -154,7 +190,14 @@ if systemctl cat systemd-resolved >/dev/null 2>&1; then
     if install -d /etc/systemd/resolved.conf.d 2>/dev/null \
        && printf '%s\n' "$RESOLVED_CONF" > /etc/systemd/resolved.conf.d/no-llmnr.conf 2>/dev/null \
        && { ! systemctl is-active --quiet systemd-resolved 2>/dev/null || systemctl restart systemd-resolved >/dev/null 2>&1; }; then
-      DISABLED_SVC="$DISABLED_SVC LLMNR(5355)+mDNS(5353)"
+      # 重启后验证 DNS 还能解析，坏了就撤掉配置恢复（别把后面的 apt 下载弄断）
+      if systemctl is-active --quiet systemd-resolved 2>/dev/null && ! timeout 5 getent hosts deb.debian.org >/dev/null 2>&1 && ! timeout 5 getent hosts raw.githubusercontent.com >/dev/null 2>&1; then
+        rm -f /etc/systemd/resolved.conf.d/no-llmnr.conf
+        systemctl restart systemd-resolved >/dev/null 2>&1 || true
+        warn "关 LLMNR 后 DNS 解析异常，已撤回该项"
+      else
+        DISABLED_SVC="$DISABLED_SVC LLMNR(5355)+mDNS(5353)"
+      fi
     fi
   fi
 fi
@@ -259,15 +302,35 @@ if printf '%s\n' "$EFF" | grep -qE '^(allowusers|denyusers|allowgroups|denygroup
   warn "sshd 有 Allow/Deny 名单限制，确认 root 在允许范围内再登：$(printf '%s\n' "$EFF" | grep -E '^(allowusers|denyusers|allowgroups|denygroups) ' | paste -sd';' -)"
 fi
 grep -qE '^[[:space:]]*Match[[:space:]]' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null && warn "sshd 有 Match 条件块，可能覆盖全局设置，登录异常先查它" || true
+# 钥匙算法被限制到不含 ed25519 时，配置校验能过但钥匙登不进：提前拦下
+PKA=$(printf '%s\n' "$EFF" | awk '$1=="pubkeyacceptedalgorithms"{print $2}')
+case ",$PKA," in *ssh-ed25519*) : ;; *) fail "PubkeyAcceptedAlgorithms 不含 ssh-ed25519，钥匙登不进，未重启";; esac
+printf '%s\n' "$EFF" | grep -qP '^authorizedkeyscommand (?!none)' 2>/dev/null && warn "sshd 配了 AuthorizedKeysCommand（外部取钥匙），确认来源可信" || true
+printf '%s\n' "$EFF" | grep -qE '^trustedusercakeys ' && warn "sshd 信任了证书颁发机构（TrustedUserCAKeys），该机构签的证书都能登录" || true
+printf '%s\n' "$EFF" | grep -qP '^forcecommand (?!none)' 2>/dev/null && warn "sshd 配了 ForceCommand，登录后会强制执行命令" || true
+LA=$(printf '%s\n' "$EFF" | awk '$1=="listenaddress"{print $2}' | paste -sd, -)
+case "$LA" in ""|*"0.0.0.0"*|*"::"*) : ;; *) warn "sshd 只监听 $LA，不是所有地址，换 IP 后可能登不进";; esac
+# TCP wrappers / PAM access 也能把 root 挡在外面，查到就提醒
+grep -qE '^[[:space:]]*(sshd|ALL)[[:space:]]*:' /etc/hosts.deny 2>/dev/null && warn "/etc/hosts.deny 有拦截规则，登录被拒先查它" || true
+[ -f /etc/security/access.conf ] && grep -qvE '^[[:space:]]*(#|$)' /etc/security/access.conf 2>/dev/null && warn "/etc/security/access.conf 有登录限制规则，确认 root 不在拒绝名单" || true
+# 主机私钥权限收紧；弱 DH moduli（<3072 位）剔除，剔完为空则保留原文件
+chmod 600 /etc/ssh/ssh_host_*_key 2>/dev/null || true
+chmod 644 /etc/ssh/ssh_host_*_key.pub 2>/dev/null || true
+if [ -f /etc/ssh/moduli ] && awk '$5<3071{f=1}END{exit !f}' /etc/ssh/moduli 2>/dev/null; then
+  awk '$5>=3071' /etc/ssh/moduli > /etc/ssh/moduli.new 2>/dev/null && [ -s /etc/ssh/moduli.new ] && mv /etc/ssh/moduli.new /etc/ssh/moduli || rm -f /etc/ssh/moduli.new
+fi
 log "sshd 配置校验通过：端口 $SSH_PORT、仅密钥登录"
 
 # fail2ban jail（禁用旧 jail 防拖累）
 write_jail() {
   mkdir -p /etc/fail2ban/jail.d
+  # bantime.increment 需 fail2ban>=0.11，老版本写了会配置校验失败
+  F2B_VER=$(fail2ban-client --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
   {
     echo "[sshd]"; echo "enabled = true"; echo "port = $SSH_PORT"
-    echo "filter = sshd"; echo "backend = $BACKEND"
+    echo "filter = sshd[mode=aggressive]"; echo "backend = $BACKEND"
     echo "maxretry = 3"; echo "findtime = 10m"; echo "bantime = 3h"
+    case "$F2B_VER" in 0.1[1-9]*|[1-9].*) echo "bantime.increment = true"; echo "bantime.factor = 2"; echo "bantime.maxtime = 1w";; esac
     echo "ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10"
     [ -n "$1" ] && echo "banaction = $1"
     echo ""; echo "[ssh-iptables]"; echo "enabled = false"
@@ -305,6 +368,8 @@ listening() { ss -tln 2>/dev/null | awk -v p="$1" 'NR>1{a=$4;n=split(a,x,":");h=
 for _ in 1 2 3 4 5 6 7 8 9 10; do listening "$SSH_PORT" && break; sleep 1; done
 listening "$SSH_PORT" || fail "重启后 $SSH_PORT 没在对外地址监听"
 SSH_OK=1
+systemctl enable ssh >/dev/null 2>&1 || true
+systemctl is-enabled ssh.socket >/dev/null 2>&1 && systemctl enable ssh.socket >/dev/null 2>&1 || true
 log "sshd 已在 $SSH_PORT 监听（当前会话不会断开）"
 
 # 启动 fail2ban，失败自动换封禁方式重试
@@ -371,7 +436,8 @@ if [ "$NTP_SYNC" -eq 1 ]; then log "时间自动同步已开启且已同步"
 elif [ "$NTP_OK" -eq 1 ]; then warn "时间自动同步已开启，但还没同步上（稍等再查 timedatectl status）"
 else warn "时间自动同步没开启，系统时间可能慢慢漂移，手动查：timedatectl status"; fi
 modprobe tcp_bbr 2>/dev/null || true
-printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\nnet.ipv4.tcp_syncookies=1\nnet.ipv4.conf.all.accept_redirects=0\nnet.ipv4.conf.default.accept_redirects=0\nnet.ipv6.conf.all.accept_redirects=0\nnet.ipv4.conf.all.send_redirects=0\nkernel.dmesg_restrict=1\nkernel.kptr_restrict=2\nkernel.yama.ptrace_scope=1\nnet.ipv4.conf.all.accept_source_route=0\nnet.ipv6.conf.all.accept_source_route=0\nnet.ipv4.icmp_echo_ignore_broadcasts=1\nfs.suid_dumpable=0\nvm.swappiness=10\n' > /etc/sysctl.d/99-bbr.conf
+install -d /etc/modules-load.d 2>/dev/null && echo tcp_bbr > /etc/modules-load.d/tcp_bbr.conf 2>/dev/null || true
+printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\nnet.ipv4.tcp_syncookies=1\nnet.ipv4.conf.all.accept_redirects=0\nnet.ipv4.conf.default.accept_redirects=0\nnet.ipv6.conf.all.accept_redirects=0\nnet.ipv4.conf.all.send_redirects=0\nkernel.dmesg_restrict=1\nkernel.kptr_restrict=2\nkernel.yama.ptrace_scope=1\nnet.ipv4.conf.all.accept_source_route=0\nnet.ipv6.conf.all.accept_source_route=0\nnet.ipv4.icmp_echo_ignore_broadcasts=1\nfs.suid_dumpable=0\nvm.swappiness=10\nnet.ipv4.conf.all.secure_redirects=0\nnet.ipv4.conf.default.secure_redirects=0\nnet.ipv4.icmp_ignore_bogus_error_responses=1\nnet.ipv4.tcp_rfc1337=1\nfs.protected_hardlinks=1\nfs.protected_symlinks=1\nfs.protected_fifos=1\nfs.protected_regular=1\nkernel.randomize_va_space=2\nkernel.panic=10\n' > /etc/sysctl.d/99-bbr.conf
 sysctl -p /etc/sysctl.d/99-bbr.conf >/dev/null 2>&1 || true
 BBR_OK=0
 [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" = bbr ] && [ "$(sysctl -n net.core.default_qdisc 2>/dev/null || true)" = fq ] && BBR_OK=1
@@ -384,6 +450,15 @@ install -d /etc/systemd/journald.conf.d 2>/dev/null && printf '[Journal]\nSystem
 journalctl --vacuum-time=7d >/dev/null 2>&1 || true
 journalctl --vacuum-size=100M >/dev/null 2>&1 || true
 systemctl enable --now fstrim.timer >/dev/null 2>&1 || true
+# 普通日志也封顶：全局 size 让日志涨到 50M 就轮转，不等一周（已有 size 设置则不动）
+if [ -f /etc/logrotate.conf ] && ! grep -qE '^[[:space:]]*size[[:space:]]' /etc/logrotate.conf; then
+  sed -i '1i size 50M' /etc/logrotate.conf 2>/dev/null || true
+fi
+# 崩溃转储封顶，防一个大进程崩溃吃掉小硬盘
+install -d /etc/systemd/coredump.conf.d 2>/dev/null && printf '[Coredump]\nProcessSizeMax=100M\nExternalSizeMax=100M\nJournalSizeMax=50M\n' > /etc/systemd/coredump.conf.d/99-size.conf 2>/dev/null || true
+# 主机名不在 /etc/hosts 时 sudo 等命令会卡几秒解析，补上
+HN=$(hostname 2>/dev/null || true)
+if [ -n "$HN" ] && ! grep -qw "$HN" /etc/hosts 2>/dev/null; then echo "127.0.1.1 $HN" >> /etc/hosts 2>/dev/null || true; fi
 # 备份只留最近 3 份，防越积越多（当前这份在内）
 ls -dt /root/ssh-hardening-backup-* 2>/dev/null | tail -n +4 | while read -r old; do rm -rf "$old"; done || true
 SERVER_IP=""
@@ -419,6 +494,16 @@ SYS_MSG="系统：$(df -h / | awk 'NR==2{print "硬盘已用 "$3"/"$2"（"$5"）
 [ -f /var/run/reboot-required ] && SYS_MSG="$SYS_MSG；有更新等重启生效"
 FAILED_UNITS=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | paste -sd, - || true)
 [ -n "$FAILED_UNITS" ] && SYS_MSG="$SYS_MSG；失败服务：$FAILED_UNITS"
+UID0=$(awk -F: '$3==0 && $1!="root"{print $1}' /etc/passwd | paste -sd, - || true)
+[ -n "$UID0" ] && SYS_MSG="$SYS_MSG；注意：还有 root 权限账号 $UID0"
+EMPTY_PW=$(awk -F: '$2==""{print $1}' /etc/shadow 2>/dev/null | paste -sd, - || true)
+[ -n "$EMPTY_PW" ] && SYS_MSG="$SYS_MSG；注意：空密码账号 $EMPTY_PW"
+DISK_USE=$(df -P / | awk 'NR==2{gsub(/%/,"",$5);print $5}')
+[ "${DISK_USE:-0}" -ge 90 ] && SYS_MSG="$SYS_MSG；硬盘已用 ${DISK_USE}%，快满了"
+INODE_USE=$(df -Pi / | awk 'NR==2{gsub(/%/,"",$5);print $5}')
+[ "${INODE_USE:-0}" -ge 90 ] && SYS_MSG="$SYS_MSG；inode 已用 ${INODE_USE}%，快满了"
+OS_ID=$(. /etc/os-release 2>/dev/null; echo "${ID:-} ${VERSION_ID:-}")
+case "$OS_ID" in "debian 10"*|"debian 11"*|"ubuntu 18."*|"ubuntu 20."*) SYS_MSG="$SYS_MSG；系统 $OS_ID 已停止维护，建议升级";; esac
 echo "   $SYS_MSG"
 echo "10. 已开放端口（对外=监听对外地址，仍可能被防火墙/安全组挡住；对内=仅本机/内网）："
 for SCOPE in 对外 对内; do
