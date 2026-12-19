@@ -45,17 +45,25 @@ trap 'rc=$?; rm -f "$TMPKEY"; if [ $rc -ne 0 ] && [ "$DONE" -eq 0 ]; then rollba
 
 [ "$(id -u)" -eq 0 ] || die "请用 root 运行"
 command -v apt-get >/dev/null || die "只支持 Debian/Ubuntu"
+command -v systemctl >/dev/null || die "没找到 systemctl，只支持 systemd 系统"
+APT_UPDATED=0
+apt_install() {
+  if [ "$APT_UPDATED" -eq 0 ]; then apt-get update -qq || return 1; APT_UPDATED=1; fi
+  apt-get install -y -qq -o DPkg::Lock::Timeout=120 "$@"
+}
+command -v ss >/dev/null || apt_install iproute2 >/dev/null 2>&1 || die "没找到 ss 且 iproute2 装不上，未做任何修改"
 SSHD_BIN=/usr/sbin/sshd
 [ -x "$SSHD_BIN" ] || die "没找到 sshd，先装 openssh-server 再跑"
 [ -f /etc/ssh/sshd_config ] || die "没找到 /etc/ssh/sshd_config"
+ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1 || ssh-keygen -A >/dev/null 2>&1 || die "sshd 主机密钥缺失且生成失败"
 mkdir -p /run/sshd "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
 OLD_PORTS=$("$SSHD_BIN" -T 2>/dev/null | awk '$1=="port"{print $2}' | paste -sd, - || true)
 log "当前 SSH 生效端口：${OLD_PORTS:-未知}，目标端口：$SSH_PORT"
 
 # 公钥
-if command -v curl >/dev/null; then curl -fsSL --retry 3 "$KEY_URL" -o "$TMPKEY" || die "公钥下载失败，未做任何修改"
-elif command -v wget >/dev/null; then wget -qO "$TMPKEY" "$KEY_URL" || die "公钥下载失败，未做任何修改"
-else apt-get update -qq && apt-get install -y -qq curl && curl -fsSL --retry 3 "$KEY_URL" -o "$TMPKEY" || die "公钥下载失败，未做任何修改"; fi
+if command -v curl >/dev/null; then curl -fsSL --retry 3 --connect-timeout 10 -m 60 "$KEY_URL" -o "$TMPKEY" || die "公钥下载失败，未做任何修改"
+elif command -v wget >/dev/null; then wget -q -T 15 -t 3 -O "$TMPKEY" "$KEY_URL" || die "公钥下载失败，未做任何修改"
+else apt_install curl && curl -fsSL --retry 3 --connect-timeout 10 -m 60 "$KEY_URL" -o "$TMPKEY" || die "公钥下载失败，未做任何修改"; fi
 grep -qE '^ssh-ed25519 [A-Za-z0-9+/=]+( .*)?$' "$TMPKEY" || die "公钥格式不对，退出（未做任何修改）"
 ssh-keygen -lf "$TMPKEY" >/dev/null || die "公钥校验失败，退出（未做任何修改）"
 KEY_FP=$(ssh-keygen -lf "$TMPKEY" | awk '{print $2}')
@@ -63,16 +71,13 @@ KEY_FP=$(ssh-keygen -lf "$TMPKEY" | awk '{print $2}')
 install -d -m 700 /root/.ssh; touch /root/.ssh/authorized_keys; chmod 600 /root/.ssh/authorized_keys
 cp -a /root/.ssh/authorized_keys "$BACKUP_DIR/authorized_keys"
 if [ -s /root/.ssh/authorized_keys ] && [ -n "$(tail -c1 /root/.ssh/authorized_keys)" ]; then echo >> /root/.ssh/authorized_keys; fi
-if grep -qxF "$(cat "$TMPKEY")" /root/.ssh/authorized_keys; then log "公钥已存在，跳过写入（$KEY_FP）"
+if grep -qF "$(awk '{print $2}' "$TMPKEY")" /root/.ssh/authorized_keys; then log "公钥已存在，跳过写入（$KEY_FP）"
 else cat "$TMPKEY" >> /root/.ssh/authorized_keys; log "公钥已写入 /root/.ssh/authorized_keys（$KEY_FP）"; fi
 
 # fail2ban：已装直接用，没装自动装（装失败则停，SSH 不动）
-BACKEND=auto; [ -f /var/log/auth.log ] || BACKEND=systemd
-APT_UPDATED=0
-apt_install() {
-  if [ "$APT_UPDATED" -eq 0 ]; then apt-get update -qq || return 1; APT_UPDATED=1; fi
-  apt-get install -y -qq "$@"
-}
+BACKEND=auto
+# auth.log 存在但没日志服务在写时改读 systemd 日志，否则 fail2ban 读到的是旧日志、封不了人
+if [ ! -f /var/log/auth.log ] || { ! systemctl is-active --quiet rsyslog 2>/dev/null && ! systemctl is-active --quiet syslog-ng 2>/dev/null; }; then BACKEND=systemd; fi
 has_systemd_py() { python3 -c 'import systemd.journal' >/dev/null 2>&1; }
 if command -v fail2ban-client >/dev/null; then
   log "检测到 fail2ban 已预装，直接配置防护"
@@ -111,8 +116,9 @@ sed -i -E "$NEUTRALIZE" /etc/ssh/sshd_config
 for f in /etc/ssh/sshd_config.d/*.conf; do
   [ -e "$f" ] && [ "$f" != "$DROPIN" ] && sed -i -E "$NEUTRALIZE" "$f" || true
 done
-sed -i -E '\#^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf#d' /etc/ssh/sshd_config
-sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
+sed -i -E '\#^[[:space:]]*Include[[:space:]=]+/etc/ssh/sshd_config\.d/\*\.conf#d' /etc/ssh/sshd_config
+if [ -s /etc/ssh/sshd_config ]; then sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
+else echo 'Include /etc/ssh/sshd_config.d/*.conf' > /etc/ssh/sshd_config; fi
 cat > "$DROPIN" <<EOF
 Port $SSH_PORT
 PubkeyAuthentication yes
@@ -197,6 +203,10 @@ if ! start_fail2ban; then
     warn "fail2ban 用 $BANACTION 没起来，自动换 $ALT 重试..."
     BANACTION=$ALT; disable_old_jails; write_jail "$BANACTION"; start_fail2ban || true
   fi
+  if ! fail2ban-client status sshd >/dev/null 2>&1 && [ -n "$BANACTION" ]; then
+    warn "fail2ban 还没起来，去掉指定封禁动作、用默认方式再试..."
+    BANACTION=""; disable_old_jails; write_jail "$BANACTION"; start_fail2ban || true
+  fi
 fi
 if fail2ban-client status sshd >/dev/null 2>&1; then
   F2B_OK=1; log "fail2ban 已启动，sshd jail 正在防护 $SSH_PORT"
@@ -244,10 +254,20 @@ BBR_OK=0
 apt_install xz-utils openssl gawk file wget curl unzip || true
 TOOLS_OK=1; for c in xz openssl gawk file wget curl unzip; do command -v "$c" >/dev/null || TOOLS_OK=0; done
 DONE=1
+# 备份只留最近 3 份，防越积越多（当前这份在内）
+ls -dt /root/ssh-hardening-backup-* 2>/dev/null | tail -n +4 | while read -r old; do rm -rf "$old"; done || true
 SERVER_IP=""
+valid_ip() {
+  if [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    [ "${BASH_REMATCH[1]}" -le 255 ] && [ "${BASH_REMATCH[2]}" -le 255 ] && [ "${BASH_REMATCH[3]}" -le 255 ] && [ "${BASH_REMATCH[4]}" -le 255 ]
+  elif [[ "$1" =~ ^[0-9a-fA-F]*:[0-9a-fA-F:]+$ ]]; then return 0
+  else return 1; fi
+}
 for U in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
-  SERVER_IP=$(curl -fsS -m 5 "$U" 2>/dev/null | tr -d ' \r\n' || true)
-  if [[ "$SERVER_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || "$SERVER_IP" =~ ^[0-9a-fA-F]*:[0-9a-fA-F:]+$ ]]; then break; fi
+  if command -v curl >/dev/null; then SERVER_IP=$(curl -fsS -m 5 "$U" 2>/dev/null | tr -d ' \r\n' || true)
+  elif command -v wget >/dev/null; then SERVER_IP=$(wget -qO- -T 5 "$U" 2>/dev/null | tr -d ' \r\n' || true)
+  else break; fi
+  if valid_ip "$SERVER_IP"; then break; fi
   SERVER_IP=""
 done
 [ -n "$SERVER_IP" ] || SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
@@ -272,7 +292,7 @@ for SCOPE in 对外 对内; do
   printf '   %-8s %-8s %s\n' PROTO PORT SERVICE
   ROWS=$(ss -tulnp 2>/dev/null | awk -v scope="$SCOPE" '
   function is_inner(h,   o) {
-    if (h ~ /^127\./ || h == "::1" || h ~ /^10\./ || h ~ /^192\.168\./ || h ~ /^169\.254\./) return 1
+    if (h ~ /^127\./ || h == "::1" || h ~ /^10\./ || h ~ /^192\.168\./ || h ~ /^169\.254\./ || h ~ /^198\.1[89]\./) return 1
     if (h ~ /^[fF][eE]80:/ || h ~ /^[fF][cCdD][0-9a-fA-F]*:/) return 1
     if (h ~ /^172\./) { split(h,o,"."); return (o[2] >= 16 && o[2] <= 31) }
     if (h ~ /^100\./) { split(h,o,"."); return (o[2] >= 64 && o[2] <= 127) }
