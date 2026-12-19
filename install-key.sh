@@ -115,19 +115,38 @@ else
 fi
 log "$SWAP_MSG"
 # 关日常用不到的服务（禁用开机自启+立即停；不存在的跳过；失败不影响已完成的加固）
-# 不动：ssh/fail2ban/网络/时间同步/日志/cron 等必需服务；systemd-resolved 本体保留（DNS 要用），只关它的 LLMNR（5355 端口，局域网名称广播，VPS 用不到）
+# 不动：ssh/fail2ban/网络/时间同步/日志/cron 等必需服务；getty/serial-getty 保留（SSH 出事时靠控制台救援，不能关）；
+# systemd-resolved 本体保留（DNS 要用），只关它的 LLMNR(5355)+mDNS(5353) 局域网广播，VPS 用不到；
+# 邮件(postfix/exim)、cloud-init、rsyslog 不动（可能在用/关了有副作用）
 DISABLED_SVC=""
-for svc in unattended-upgrades qemu-guest-agent getty@tty1 serial-getty@ttyS0 cups cups-browsed bluetooth ModemManager avahi-daemon; do
-  if systemctl cat "$svc" >/dev/null 2>&1; then
-    if systemctl disable --now "$svc" >/dev/null 2>&1; then DISABLED_SVC="$DISABLED_SVC $svc"; fi
-  fi
+disable_svc() {
+  systemctl cat "$1" >/dev/null 2>&1 || return 0
+  local was=0
+  systemctl is-enabled "$1" >/dev/null 2>&1 && was=1
+  systemctl is-active --quiet "$1" 2>/dev/null && was=1
+  if systemctl disable --now "$1" >/dev/null 2>&1 && [ "$was" -eq 1 ]; then DISABLED_SVC="$DISABLED_SVC $1"; fi
+}
+for svc in unattended-upgrades apt-daily.timer apt-daily-upgrade.timer motd-news.timer man-db.timer \
+           qemu-guest-agent open-vm-tools spice-vdagentd cups cups-browsed bluetooth ModemManager avahi-daemon \
+           rpcbind rpcbind.socket multipathd multipathd.socket iscsid iscsid.socket open-iscsi \
+           packagekit fwupd fwupd-refresh.timer apport whoopsie kerneloops sysstat pollinate \
+           landscape-client ua-timer.timer esm-cache systemd-networkd-wait-online NetworkManager-wait-online; do
+  disable_svc "$svc"
 done
+# snapd 吃内存又自动更新：没装任何 snap 应用才关，装了应用的不动
+if command -v snap >/dev/null 2>&1; then
+  SNAP_APPS=$(timeout 10 snap list 2>/dev/null | awk 'NR>1{print $1}' | grep -vE '^(core|core[0-9]+|bare|snapd|snap-store)$' || true)
+  if [ -z "$SNAP_APPS" ]; then
+    for svc in snapd.service snapd.socket snapd.seeded.service; do disable_svc "$svc"; done
+  fi
+fi
 if systemctl cat systemd-resolved >/dev/null 2>&1; then
-  if [ "$(cat /etc/systemd/resolved.conf.d/no-llmnr.conf 2>/dev/null)" != "$(printf '[Resolve]\nLLMNR=no')" ]; then
+  RESOLVED_CONF=$(printf '[Resolve]\nLLMNR=no\nMulticastDNS=no')
+  if [ "$(cat /etc/systemd/resolved.conf.d/no-llmnr.conf 2>/dev/null)" != "$RESOLVED_CONF" ]; then
     if install -d /etc/systemd/resolved.conf.d 2>/dev/null \
-       && printf '[Resolve]\nLLMNR=no\n' > /etc/systemd/resolved.conf.d/no-llmnr.conf 2>/dev/null \
+       && printf '%s\n' "$RESOLVED_CONF" > /etc/systemd/resolved.conf.d/no-llmnr.conf 2>/dev/null \
        && { ! systemctl is-active --quiet systemd-resolved 2>/dev/null || systemctl restart systemd-resolved >/dev/null 2>&1; }; then
-      DISABLED_SVC="$DISABLED_SVC LLMNR(5355)"
+      DISABLED_SVC="$DISABLED_SVC LLMNR(5355)+mDNS(5353)"
     fi
   fi
 fi
@@ -172,7 +191,7 @@ cp -a /etc/ssh/sshd_config "$BACKUP_DIR/sshd_config"
 if [ -f "$JAIL_FILE" ]; then JAIL_EXISTED=1; cp -a "$JAIL_FILE" "$BACKUP_DIR/zz-sshd.local"; fi
 CHANGED=1
 mkdir -p /etc/ssh/sshd_config.d
-NEUTRALIZE='s/^([[:space:]]*(Port|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication|PubkeyAuthentication|PermitRootLogin|AuthenticationMethods)[[:space:]=]+.*)$/# install-key 已接管: \1/I'
+NEUTRALIZE='s/^([[:space:]]*(Port|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication|PubkeyAuthentication|PermitRootLogin|AuthenticationMethods|MaxAuthTries|LoginGraceTime|PermitEmptyPasswords|X11Forwarding|UseDNS|GSSAPIAuthentication)[[:space:]=]+.*)$/# install-key 已接管: \1/I'
 sed -i -E "$NEUTRALIZE" /etc/ssh/sshd_config
 for f in /etc/ssh/sshd_config.d/*.conf; do
   [ -e "$f" ] && [ "$f" != "$DROPIN" ] && sed -i -E "$NEUTRALIZE" "$f" || true
@@ -188,13 +207,19 @@ KbdInteractiveAuthentication no
 ChallengeResponseAuthentication no
 PermitRootLogin prohibit-password
 AuthenticationMethods publickey
+MaxAuthTries 3
+LoginGraceTime 30
+PermitEmptyPasswords no
+X11Forwarding no
+UseDNS no
+GSSAPIAuthentication no
 EOF
 chmod 600 "$DROPIN"
 "$SSHD_BIN" -t || fail "sshd 配置校验失败，未重启"
 EFF=$("$SSHD_BIN" -T) || fail "读取 sshd 生效配置失败，未重启"
 EFF_PORTS=$(printf '%s\n' "$EFF" | awk '$1=="port"{print $2}' | paste -sd, -)
 [ "$EFF_PORTS" = "$SSH_PORT" ] || fail "生效端口不是只有 $SSH_PORT（实际：$EFF_PORTS），未重启"
-for kv in 'passwordauthentication no' 'pubkeyauthentication yes' 'kbdinteractiveauthentication no' 'permitrootlogin without-password' 'authenticationmethods publickey'; do
+for kv in 'passwordauthentication no' 'pubkeyauthentication yes' 'kbdinteractiveauthentication no' 'permitrootlogin without-password' 'authenticationmethods publickey' 'maxauthtries 3' 'logingracetime 30' 'permitemptypasswords no' 'x11forwarding no' 'usedns no' 'gssapiauthentication no'; do
   printf '%s\n' "$EFF" | grep -qx "$kv" || fail "生效配置不对：$kv，未重启"
 done
 log "sshd 配置校验通过：端口 $SSH_PORT、仅密钥登录"
@@ -309,16 +334,18 @@ if [ "$NTP_SYNC" -eq 1 ]; then log "时间自动同步已开启且已同步"
 elif [ "$NTP_OK" -eq 1 ]; then warn "时间自动同步已开启，但还没同步上（稍等再查 timedatectl status）"
 else warn "时间自动同步没开启，系统时间可能慢慢漂移，手动查：timedatectl status"; fi
 modprobe tcp_bbr 2>/dev/null || true
-printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n' > /etc/sysctl.d/99-bbr.conf
+printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\nnet.ipv4.tcp_syncookies=1\nnet.ipv4.conf.all.accept_redirects=0\nnet.ipv4.conf.default.accept_redirects=0\nnet.ipv6.conf.all.accept_redirects=0\nnet.ipv4.conf.all.send_redirects=0\nkernel.dmesg_restrict=1\n' > /etc/sysctl.d/99-bbr.conf
 sysctl -p /etc/sysctl.d/99-bbr.conf >/dev/null 2>&1 || true
 BBR_OK=0
 [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" = bbr ] && [ "$(sysctl -n net.core.default_qdisc 2>/dev/null || true)" = fq ] && BBR_OK=1
-apt_install xz-utils openssl gawk file wget curl unzip || true
+apt_install xz-utils openssl gawk file wget curl unzip ca-certificates || true
 TOOLS_OK=1; for c in xz openssl gawk file wget curl unzip; do command -v "$c" >/dev/null || TOOLS_OK=0; done
 # 清垃圾放最后：所有 apt 安装都做完了再清，清完不再产生新缓存
 apt-get autoremove -y -qq >/dev/null 2>&1 || true
 apt-get clean >/dev/null 2>&1 || true
+install -d /etc/systemd/journald.conf.d 2>/dev/null && printf '[Journal]\nSystemMaxUse=100M\n' > /etc/systemd/journald.conf.d/99-size.conf 2>/dev/null || true
 journalctl --vacuum-time=7d >/dev/null 2>&1 || true
+journalctl --vacuum-size=100M >/dev/null 2>&1 || true
 # 备份只留最近 3 份，防越积越多（当前这份在内）
 ls -dt /root/ssh-hardening-backup-* 2>/dev/null | tail -n +4 | while read -r old; do rm -rf "$old"; done || true
 SERVER_IP=""
