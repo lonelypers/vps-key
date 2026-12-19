@@ -2,7 +2,7 @@
 # 一键（Debian/Ubuntu，root）：装公钥→虚拟内存+关无用服务(先腾资源)→关密码+SSH改55554+fail2ban(3次封3小时)→上海时区+时间同步+BBR+常用工具→清垃圾
 # 用法：curl -fsSL https://raw.githubusercontent.com/lonelypers/vps-key/main/install-key.sh | bash
 set -euo pipefail
-export DEBIAN_FRONTEND=noninteractive
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a UCF_FORCE_CONFOLD=1
 SSH_PORT=55554
 KEY_URL="https://raw.githubusercontent.com/lonelypers/vps-key/main/id_ed25519.pub"
 DROPIN=/etc/ssh/sshd_config.d/00-00-key-only.conf
@@ -48,8 +48,9 @@ command -v apt-get >/dev/null || die "只支持 Debian/Ubuntu"
 command -v systemctl >/dev/null || die "没找到 systemctl，只支持 systemd 系统"
 APT_UPDATED=0
 apt_install() {
-  if [ "$APT_UPDATED" -eq 0 ]; then apt-get update -qq || return 1; APT_UPDATED=1; fi
-  apt-get install -y -qq -o DPkg::Lock::Timeout=120 "$@"
+  # update 失败不直接判死：个别第三方源坏掉时本地缓存往往还能装，装不上再报错
+  if [ "$APT_UPDATED" -eq 0 ]; then apt-get update -qq </dev/null || warn "apt update 有源失败，尝试用本地缓存继续"; APT_UPDATED=1; fi
+  apt-get install -y -qq -o DPkg::Lock::Timeout=120 "$@" </dev/null
 }
 command -v ss >/dev/null || apt_install iproute2 >/dev/null 2>&1 || die "没找到 ss 且 iproute2 装不上，未做任何修改"
 SSHD_BIN=/usr/sbin/sshd
@@ -68,10 +69,17 @@ grep -qE '^ssh-ed25519 [A-Za-z0-9+/=]+( .*)?$' "$TMPKEY" || die "公钥格式不
 ssh-keygen -lf "$TMPKEY" >/dev/null || die "公钥校验失败，退出（未做任何修改）"
 KEY_FP=$(ssh-keygen -lf "$TMPKEY" | awk '{print $2}')
 [ "$KEY_FP" = "$EXPECTED_FP" ] || die "公钥指纹不符（实际 $KEY_FP），退出（未做任何修改）"
+# root 账号本身要能登录：密码过期/账号到期会连密钥一起挡（踩过），壳是 nologin 也登不进去
+chage -m 0 -M 99999 -I -1 -E -1 root 2>/dev/null || true
+command -v faillock >/dev/null 2>&1 && faillock --user root --reset >/dev/null 2>&1 || true
+ROOT_SHELL=$(getent passwd root | cut -d: -f7)
+case "$ROOT_SHELL" in */nologin|*/false|"") [ -x /bin/bash ] && usermod -s /bin/bash root 2>/dev/null || true;; esac
+chmod go-w /root 2>/dev/null || true
 install -d -m 700 /root/.ssh; touch /root/.ssh/authorized_keys; chmod 600 /root/.ssh/authorized_keys
+chown root:root /root/.ssh /root/.ssh/authorized_keys 2>/dev/null || true
 cp -a /root/.ssh/authorized_keys "$BACKUP_DIR/authorized_keys"
 if [ -s /root/.ssh/authorized_keys ] && [ -n "$(tail -c1 /root/.ssh/authorized_keys)" ]; then echo >> /root/.ssh/authorized_keys; fi
-if grep -qF "$(awk '{print $2}' "$TMPKEY")" /root/.ssh/authorized_keys; then log "公钥已存在，跳过写入（$KEY_FP）"
+if awk -v k="$(awk '{print $2}' "$TMPKEY")" '$1=="ssh-ed25519" && $2==k{f=1}END{exit !f}' /root/.ssh/authorized_keys; then log "公钥已存在，跳过写入（$KEY_FP）"
 else cat "$TMPKEY" >> /root/.ssh/authorized_keys; log "公钥已写入 /root/.ssh/authorized_keys（$KEY_FP）"; fi
 
 # 先腾资源再装东西：清 apt 缓存给 swap 让硬盘空间；小内存机先有 swap 才扛得住后面的 apt 安装；
@@ -130,7 +138,7 @@ for svc in unattended-upgrades apt-daily.timer apt-daily-upgrade.timer motd-news
            qemu-guest-agent open-vm-tools spice-vdagentd cups cups-browsed bluetooth ModemManager avahi-daemon \
            rpcbind rpcbind.socket multipathd multipathd.socket iscsid iscsid.socket open-iscsi \
            packagekit fwupd fwupd-refresh.timer apport whoopsie kerneloops sysstat pollinate \
-           landscape-client ua-timer.timer esm-cache systemd-networkd-wait-online NetworkManager-wait-online; do
+           landscape-client ua-timer.timer esm-cache telnet.socket rlogin.socket rexec.socket rsh.socket tftp.socket xinetd inetd systemd-networkd-wait-online NetworkManager-wait-online; do
   disable_svc "$svc"
 done
 # snapd 吃内存又自动更新：没装任何 snap 应用才关，装了应用的不动
@@ -185,13 +193,28 @@ else
   log "未检测到启用的 ufw，本地防火墙未改动"
 fi
 
+if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+  firewall-cmd --permanent --add-port="$SSH_PORT/tcp" >/dev/null && firewall-cmd --reload >/dev/null || die "firewalld 放行 $SSH_PORT 失败（SSH 未改动）"
+  log "firewalld 已放行 $SSH_PORT/tcp"
+fi
+if [ "$(getenforce 2>/dev/null || true)" = Enforcing ]; then
+  if command -v semanage >/dev/null; then
+    semanage port -a -t ssh_port_t -p tcp "$SSH_PORT" 2>/dev/null || semanage port -m -t ssh_port_t -p tcp "$SSH_PORT" 2>/dev/null || die "SELinux 放行 $SSH_PORT 失败（SSH 未改动）"
+    log "SELinux 已放行 $SSH_PORT/tcp"
+  else die "SELinux enforcing 但没 semanage，改端口会被挡（SSH 未改动）"; fi
+fi
+# cloud-init 可能在重启时把密码登录写回来，提前关掉
+if [ -d /etc/cloud ]; then
+  install -d /etc/cloud/cloud.cfg.d 2>/dev/null && printf 'ssh_pwauth: false\n' > /etc/cloud/cloud.cfg.d/99-no-pwauth.cfg 2>/dev/null || true
+fi
+
 # 写 sshd 配置（备份，校验生效值，不对就回滚）
 cp -a /etc/ssh/sshd_config "$BACKUP_DIR/sshd_config"
 [ -d /etc/ssh/sshd_config.d ] && cp -a /etc/ssh/sshd_config.d "$BACKUP_DIR/sshd_config.d"
 if [ -f "$JAIL_FILE" ]; then JAIL_EXISTED=1; cp -a "$JAIL_FILE" "$BACKUP_DIR/zz-sshd.local"; fi
 CHANGED=1
 mkdir -p /etc/ssh/sshd_config.d
-NEUTRALIZE='s/^([[:space:]]*(Port|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication|PubkeyAuthentication|PermitRootLogin|AuthenticationMethods|MaxAuthTries|LoginGraceTime|PermitEmptyPasswords|X11Forwarding|UseDNS|GSSAPIAuthentication)[[:space:]=]+.*)$/# install-key 已接管: \1/I'
+NEUTRALIZE='s/^([[:space:]]*(Port|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication|PubkeyAuthentication|PermitRootLogin|AuthenticationMethods|MaxAuthTries|LoginGraceTime|PermitEmptyPasswords|X11Forwarding|UseDNS|GSSAPIAuthentication|AuthorizedKeysFile|HostbasedAuthentication|IgnoreRhosts|PermitUserEnvironment|MaxStartups|ClientAliveInterval|ClientAliveCountMax|StrictModes)[[:space:]=]+.*)$/# install-key 已接管: \1/I'
 sed -i -E "$NEUTRALIZE" /etc/ssh/sshd_config
 for f in /etc/ssh/sshd_config.d/*.conf; do
   [ -e "$f" ] && [ "$f" != "$DROPIN" ] && sed -i -E "$NEUTRALIZE" "$f" || true
@@ -213,15 +236,29 @@ PermitEmptyPasswords no
 X11Forwarding no
 UseDNS no
 GSSAPIAuthentication no
+AuthorizedKeysFile .ssh/authorized_keys
+HostbasedAuthentication no
+IgnoreRhosts yes
+PermitUserEnvironment no
+StrictModes yes
+MaxStartups 10:30:60
+ClientAliveInterval 300
+ClientAliveCountMax 2
 EOF
 chmod 600 "$DROPIN"
 "$SSHD_BIN" -t || fail "sshd 配置校验失败，未重启"
 EFF=$("$SSHD_BIN" -T) || fail "读取 sshd 生效配置失败，未重启"
 EFF_PORTS=$(printf '%s\n' "$EFF" | awk '$1=="port"{print $2}' | paste -sd, -)
 [ "$EFF_PORTS" = "$SSH_PORT" ] || fail "生效端口不是只有 $SSH_PORT（实际：$EFF_PORTS），未重启"
-for kv in 'passwordauthentication no' 'pubkeyauthentication yes' 'kbdinteractiveauthentication no' 'permitrootlogin without-password' 'authenticationmethods publickey' 'maxauthtries 3' 'logingracetime 30' 'permitemptypasswords no' 'x11forwarding no' 'usedns no' 'gssapiauthentication no'; do
+for kv in 'passwordauthentication no' 'pubkeyauthentication yes' 'kbdinteractiveauthentication no' 'permitrootlogin without-password' 'authenticationmethods publickey' 'maxauthtries 3' 'logingracetime 30' 'permitemptypasswords no' 'x11forwarding no' 'usedns no' 'gssapiauthentication no' 'hostbasedauthentication no' 'ignorerhosts yes' 'permituserenvironment no' 'strictmodes yes' 'maxstartups 10:30:60' 'clientaliveinterval 300' 'clientalivecountmax 2'; do
   printf '%s\n' "$EFF" | grep -qx "$kv" || fail "生效配置不对：$kv，未重启"
 done
+printf '%s\n' "$EFF" | grep -q '^authorizedkeysfile .ssh/authorized_keys' || fail "AuthorizedKeysFile 不对，未重启"
+# AllowUsers/DenyUsers/ForceCommand/Match 可能绕过上面的全局校验，查到就停下让人看，不硬改
+if printf '%s\n' "$EFF" | grep -qE '^(allowusers|denyusers|allowgroups|denygroups) '; then
+  warn "sshd 有 Allow/Deny 名单限制，确认 root 在允许范围内再登：$(printf '%s\n' "$EFF" | grep -E '^(allowusers|denyusers|allowgroups|denygroups) ' | paste -sd';' -)"
+fi
+grep -qE '^[[:space:]]*Match[[:space:]]' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null && warn "sshd 有 Match 条件块，可能覆盖全局设置，登录异常先查它" || true
 log "sshd 配置校验通过：端口 $SSH_PORT、仅密钥登录"
 
 # fail2ban jail（禁用旧 jail 防拖累）
@@ -334,7 +371,7 @@ if [ "$NTP_SYNC" -eq 1 ]; then log "时间自动同步已开启且已同步"
 elif [ "$NTP_OK" -eq 1 ]; then warn "时间自动同步已开启，但还没同步上（稍等再查 timedatectl status）"
 else warn "时间自动同步没开启，系统时间可能慢慢漂移，手动查：timedatectl status"; fi
 modprobe tcp_bbr 2>/dev/null || true
-printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\nnet.ipv4.tcp_syncookies=1\nnet.ipv4.conf.all.accept_redirects=0\nnet.ipv4.conf.default.accept_redirects=0\nnet.ipv6.conf.all.accept_redirects=0\nnet.ipv4.conf.all.send_redirects=0\nkernel.dmesg_restrict=1\n' > /etc/sysctl.d/99-bbr.conf
+printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\nnet.ipv4.tcp_syncookies=1\nnet.ipv4.conf.all.accept_redirects=0\nnet.ipv4.conf.default.accept_redirects=0\nnet.ipv6.conf.all.accept_redirects=0\nnet.ipv4.conf.all.send_redirects=0\nkernel.dmesg_restrict=1\nkernel.kptr_restrict=2\nkernel.yama.ptrace_scope=1\nnet.ipv4.conf.all.accept_source_route=0\nnet.ipv6.conf.all.accept_source_route=0\nnet.ipv4.icmp_echo_ignore_broadcasts=1\nfs.suid_dumpable=0\nvm.swappiness=10\n' > /etc/sysctl.d/99-bbr.conf
 sysctl -p /etc/sysctl.d/99-bbr.conf >/dev/null 2>&1 || true
 BBR_OK=0
 [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" = bbr ] && [ "$(sysctl -n net.core.default_qdisc 2>/dev/null || true)" = fq ] && BBR_OK=1
@@ -343,9 +380,10 @@ TOOLS_OK=1; for c in xz openssl gawk file wget curl unzip; do command -v "$c" >/
 # 清垃圾放最后：所有 apt 安装都做完了再清，清完不再产生新缓存
 apt-get autoremove -y -qq >/dev/null 2>&1 || true
 apt-get clean >/dev/null 2>&1 || true
-install -d /etc/systemd/journald.conf.d 2>/dev/null && printf '[Journal]\nSystemMaxUse=100M\n' > /etc/systemd/journald.conf.d/99-size.conf 2>/dev/null || true
+install -d /etc/systemd/journald.conf.d 2>/dev/null && printf '[Journal]\nSystemMaxUse=100M\nRuntimeMaxUse=50M\n' > /etc/systemd/journald.conf.d/99-size.conf 2>/dev/null || true
 journalctl --vacuum-time=7d >/dev/null 2>&1 || true
 journalctl --vacuum-size=100M >/dev/null 2>&1 || true
+systemctl enable --now fstrim.timer >/dev/null 2>&1 || true
 # 备份只留最近 3 份，防越积越多（当前这份在内）
 ls -dt /root/ssh-hardening-backup-* 2>/dev/null | tail -n +4 | while read -r old; do rm -rf "$old"; done || true
 SERVER_IP=""
@@ -377,6 +415,11 @@ else echo "6. 时区已改为上海时间，时间自动同步没开启（见上
 if [ "$BBR_OK" -eq 1 ]; then echo "7. BBR 已开启"; else echo "7. BBR 没开启（内核可能不支持）"; fi
 if [ "$TOOLS_OK" -eq 1 ]; then echo "8. 常用工具已安装"; else echo "8. 常用工具没装全"; fi
 echo "9. 垃圾文件已清理"
+SYS_MSG="系统：$(df -h / | awk 'NR==2{print "硬盘已用 "$3"/"$2"（"$5"）"}')，内存 $(free -m | awk 'NR==2{print "已用 "$3"M/"$2"M"}')"
+[ -f /var/run/reboot-required ] && SYS_MSG="$SYS_MSG；有更新等重启生效"
+FAILED_UNITS=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | paste -sd, - || true)
+[ -n "$FAILED_UNITS" ] && SYS_MSG="$SYS_MSG；失败服务：$FAILED_UNITS"
+echo "   $SYS_MSG"
 echo "10. 已开放端口（对外=监听对外地址，仍可能被防火墙/安全组挡住；对内=仅本机/内网）："
 for SCOPE in 对外 对内; do
   echo "   【${SCOPE}】"
