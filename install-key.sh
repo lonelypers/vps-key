@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一键（Debian/Ubuntu，root）：装公钥+关密码+SSH改55554+fail2ban(3次封3小时)+BBR+上海时区+时间自动同步+常用工具
+# 一键（Debian/Ubuntu，root）：装公钥+关密码+SSH改55554+fail2ban(3次封3小时)+BBR+上海时区+时间自动同步+常用工具+清垃圾+关无用服务
 # 用法：curl -fsSL https://raw.githubusercontent.com/lonelypers/vps-key/main/install-key.sh | bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
@@ -286,7 +286,17 @@ apt-get autoremove -y -qq >/dev/null 2>&1 || true
 apt-get clean >/dev/null 2>&1 || true
 journalctl --vacuum-time=7d >/dev/null 2>&1 || true
 echo "7. 垃圾文件已清理"
-echo "8. 已开放端口（对外=监听对外地址，仍可能被防火墙/安全组挡住；对内=仅本机/内网）："
+# 关日常用不到的服务（禁用开机自启+立即停；不存在的跳过；失败不影响已完成的加固）
+# 不动：ssh/fail2ban/网络/DNS/时间同步/日志/cron 等必需服务
+DISABLED_SVC=""
+for svc in unattended-upgrades qemu-guest-agent getty@tty1 serial-getty@ttyS0 cups cups-browsed bluetooth ModemManager avahi-daemon; do
+  if systemctl cat "$svc" >/dev/null 2>&1; then
+    if systemctl disable --now "$svc" >/dev/null 2>&1; then DISABLED_SVC="$DISABLED_SVC $svc"; fi
+  fi
+done
+if [ -n "$DISABLED_SVC" ]; then echo "8. 无用服务已关闭（重启不自启）：$DISABLED_SVC"
+else echo "8. 无用服务：无可关闭的"; fi
+echo "9. 已开放端口（对外=监听对外地址，仍可能被防火墙/安全组挡住；对内=仅本机/内网）："
 for SCOPE in 对外 对内; do
   echo "   【${SCOPE}】"
   printf '   %-8s %-8s %s\n' PROTO PORT SERVICE
