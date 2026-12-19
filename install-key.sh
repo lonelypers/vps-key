@@ -216,12 +216,15 @@ else warn "时间自动同步没开启，系统时间可能慢慢漂移，手动
 modprobe tcp_bbr 2>/dev/null || true
 printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n' > /etc/sysctl.d/99-bbr.conf
 sysctl -p /etc/sysctl.d/99-bbr.conf >/dev/null 2>&1 || true
+BBR_OK=0; [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" = "bbr" ] && BBR_OK=1
 apt_install xz-utils openssl gawk file wget curl unzip || true
+TOOLS_OK=1; for c in xz openssl gawk file wget curl unzip; do command -v "$c" >/dev/null || TOOLS_OK=0; done
 DONE=1
 SERVER_IP=""
 for U in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
   SERVER_IP=$(curl -fsS -m 5 "$U" 2>/dev/null | tr -d ' \r\n' || true)
-  case "$SERVER_IP" in *[!0-9.]*|"") SERVER_IP="" ;; *) break ;; esac
+  if [[ "$SERVER_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || "$SERVER_IP" =~ ^[0-9a-fA-F]*:[0-9a-fA-F:]+$ ]]; then break; fi
+  SERVER_IP=""
 done
 [ -n "$SERVER_IP" ] || SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
 echo
@@ -230,24 +233,32 @@ echo "1. 已开启密钥登录，关闭密码登录"
 echo "2. SSH 端口已改为 $SSH_PORT"
 if [ "$F2B_OK" -eq 1 ]; then echo "3. fail2ban 已开启：3 次失败封禁 3 小时"
 else echo "3. fail2ban 没能启动，封禁防护未生效"; fi
-echo "4. BBR 已开启"
+if [ "$BBR_OK" -eq 1 ]; then echo "4. BBR 已开启"; else echo "4. BBR 没开启（内核可能不支持）"; fi
 if [ "$NTP_OK" -eq 1 ]; then echo "5. 时区已改为上海时间，时间自动同步已开启"
 else echo "5. 时区已改为上海时间，时间自动同步没开启（见上方提醒）"; fi
-echo "6. 常用工具已安装"
-echo "7. 垃圾文件已清理"
+if [ "$TOOLS_OK" -eq 1 ]; then echo "6. 常用工具已安装"; else echo "6. 常用工具没装全"; fi
 apt-get autoremove -y -qq >/dev/null 2>&1 || true
 apt-get clean >/dev/null 2>&1 || true
 journalctl --vacuum-time=7d >/dev/null 2>&1 || true
-echo "8. 已开放端口（对外=外网可连，对内=仅本机）："
+echo "7. 垃圾文件已清理"
+echo "8. 已开放端口（对外=外网可连，对内=仅本机/内网）："
 for SCOPE in 对外 对内; do
   echo "   【${SCOPE}】"
   printf '   %-8s %-8s %s\n' PROTO PORT SERVICE
-  ROWS=$(ss -tulnp 2>/dev/null | awk -v scope="$SCOPE" 'NR>1 {
+  ROWS=$(ss -tulnp 2>/dev/null | awk -v scope="$SCOPE" '
+  function is_inner(h,   o) {
+    if (h ~ /^127\./ || h == "::1" || h ~ /^10\./ || h ~ /^192\.168\./ || h ~ /^169\.254\./) return 1
+    if (h ~ /^[fF][eE]80:/ || h ~ /^[fF][cCdD][0-9a-fA-F]*:/) return 1
+    if (h ~ /^172\./) { split(h,o,"."); return (o[2] >= 16 && o[2] <= 31) }
+    if (h ~ /^100\./) { split(h,o,"."); return (o[2] >= 64 && o[2] <= 127) }
+    return 0
+  }
+  NR>1 {
     addr=$5; n=split(addr,a,":"); port=a[n];
     host=substr(addr,1,length(addr)-length(port)-1); gsub(/^\[|\]$/,"",host);
-    inner = (host ~ /^127\./ || host == "::1") ? "对内" : "对外";
+    inner = is_inner(host) ? "对内" : "对外";
     if (inner != scope) next;
-    svc=$7; gsub(/.*\("/,"",svc); gsub(/".*/,"",svc);
+    svc=$7; gsub(/.*\("/,"",svc); gsub(/".*/,"",svc); if (svc == "") svc="-";
     printf "   %-8s %-8s %s\n", $1, port, svc
   }' | sort -u)
   if [ -n "$ROWS" ]; then printf '%s\n' "$ROWS"; else echo "   （无）"; fi
