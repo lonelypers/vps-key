@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一键（Debian/Ubuntu，root）：装公钥+关密码+SSH改55554+fail2ban(3次封3小时)+BBR+上海时区+常用工具
+# 一键（Debian/Ubuntu，root）：装公钥+关密码+SSH改55554+fail2ban(3次封3小时)+BBR+上海时区+时间自动同步+常用工具
 # 用法：curl -fsSL https://raw.githubusercontent.com/lonelypers/vps-key/main/install-key.sh | bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
@@ -194,6 +194,25 @@ if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -qi '^Status: acti
   ufw --force delete allow OpenSSH >/dev/null 2>&1 || true
 fi
 timedatectl set-timezone Asia/Shanghai 2>/dev/null || ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+# 时间自动同步（NTP）：已有 chrony 用 chrony，否则 systemd-timesyncd，装不上再试 chrony。
+# 失败只提醒、不回滚 SSH（时间不准不该把加固成果推翻）。
+NTP_OK=0
+if systemctl is-active --quiet chrony 2>/dev/null || systemctl is-active --quiet chronyd 2>/dev/null; then
+  systemctl enable chrony >/dev/null 2>&1 || systemctl enable chronyd >/dev/null 2>&1 || true
+  chronyc makestep >/dev/null 2>&1 || true
+  NTP_OK=1
+elif timedatectl set-ntp true >/dev/null 2>&1 && systemctl is-active --quiet systemd-timesyncd 2>/dev/null; then
+  systemctl enable systemd-timesyncd >/dev/null 2>&1 || true
+  NTP_OK=1
+elif apt_install systemd-timesyncd >/dev/null 2>&1 && systemctl enable --now systemd-timesyncd >/dev/null 2>&1; then
+  timedatectl set-ntp true >/dev/null 2>&1 || true
+  NTP_OK=1
+elif apt_install chrony >/dev/null 2>&1 && systemctl enable --now chrony >/dev/null 2>&1; then
+  chronyc makestep >/dev/null 2>&1 || true
+  NTP_OK=1
+fi
+if [ "$NTP_OK" -eq 1 ]; then log "时间自动同步已开启（开机自启）"
+else warn "时间自动同步没开启，系统时间可能慢慢漂移，手动查：timedatectl status"; fi
 modprobe tcp_bbr 2>/dev/null || true
 printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n' > /etc/sysctl.d/99-bbr.conf
 sysctl -p /etc/sysctl.d/99-bbr.conf >/dev/null 2>&1 || true
@@ -207,7 +226,8 @@ echo "2. SSH 端口已改为 $SSH_PORT"
 if [ "$F2B_OK" -eq 1 ]; then echo "3. fail2ban 已开启：3 次失败封禁 3 小时"
 else echo "3. fail2ban 没能启动，封禁防护未生效"; fi
 echo "4. BBR 已开启"
-echo "5. 时区已改为上海时间"
+if [ "$NTP_OK" -eq 1 ]; then echo "5. 时区已改为上海时间，时间自动同步已开启"
+else echo "5. 时区已改为上海时间，时间自动同步没开启（见上方提醒）"; fi
 echo "6. 常用工具已安装"
 echo "7. 垃圾文件已清理"
 apt-get autoremove -y -qq >/dev/null 2>&1 || true
