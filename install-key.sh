@@ -2,6 +2,7 @@
 # 一键（Debian/Ubuntu，root）：装公钥→虚拟内存+关无用服务(先腾资源)→关密码+SSH改55554+fail2ban(3次封3小时)→上海时区+时间同步+BBR+常用工具→清垃圾
 # 用法：curl -fsSL https://raw.githubusercontent.com/lonelypers/vps-key/main/install-key.sh | bash
 set -euo pipefail
+umask 077
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a UCF_FORCE_CONFOLD=1
 SSH_PORT=55554
 KEY_URL="https://raw.githubusercontent.com/lonelypers/vps-key/main/id_ed25519.pub"
@@ -42,8 +43,13 @@ rollback_sshd() {
 fail() { printf '[错误] %s\n' "$*"; rollback_sshd; exit 1; }
 trap 'echo "[错误] 第 $LINENO 行失败：$BASH_COMMAND"' ERR
 trap 'rc=$?; rm -f "$TMPKEY"; if [ $rc -ne 0 ] && [ "$DONE" -eq 0 ]; then rollback_sshd; fi' EXIT
+main() {
 
 [ "$(id -u)" -eq 0 ] || die "请用 root 运行"
+if command -v flock >/dev/null && (exec 9>/tmp/install-key.lock) 2>/dev/null; then
+  exec 9>/tmp/install-key.lock
+  flock -n 9 || die "另一个 install-key 正在运行，等它跑完再试"
+fi
 command -v apt-get >/dev/null || die "只支持 Debian/Ubuntu"
 command -v systemctl >/dev/null || die "没找到 systemctl，只支持 systemd 系统"
 APT_UPDATED=0
@@ -53,6 +59,8 @@ apt_install() {
   apt-get install -y -qq -o DPkg::Lock::Timeout=120 "$@" </dev/null
 }
 command -v ss >/dev/null || apt_install iproute2 >/dev/null 2>&1 || die "没找到 ss 且 iproute2 装不上，未做任何修改"
+PORT_USER=$(ss -tlnpH "sport = :$SSH_PORT" 2>/dev/null | grep -oE '\(\("[^"]+"' | head -1 | cut -d'"' -f3 || true)
+[ -z "$PORT_USER" ] || [ "$PORT_USER" = sshd ] || die "$SSH_PORT 已被 $PORT_USER 占用，先处理它再跑（SSH 未改动）"
 # dpkg 中断状态会让后面所有 apt 安装失败，先修好（没有中断则跳过）
 if [ -n "$(dpkg --audit 2>/dev/null)" ]; then
   warn "dpkg 有中断的安装，正在修复..."
@@ -72,6 +80,8 @@ SSHD_BIN=/usr/sbin/sshd
 [ -x "$SSHD_BIN" ] || die "没找到 sshd，先装 openssh-server 再跑"
 [ -f /etc/ssh/sshd_config ] || die "没找到 /etc/ssh/sshd_config"
 ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1 || ssh-keygen -A >/dev/null 2>&1 || die "sshd 主机密钥缺失且生成失败"
+[ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N '' >/dev/null 2>&1 || true
+rm -f /etc/ssh/ssh_host_dsa_key /etc/ssh/ssh_host_dsa_key.pub
 mkdir -p /run/sshd "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
 OLD_PORTS=$("$SSHD_BIN" -T 2>/dev/null | awk '$1=="port"{print $2}' | paste -sd, - || true)
 log "当前 SSH 生效端口：${OLD_PORTS:-未知}，目标端口：$SSH_PORT"
@@ -86,6 +96,7 @@ KEY_FP=$(ssh-keygen -lf "$TMPKEY" | awk '{print $2}')
 [ "$KEY_FP" = "$EXPECTED_FP" ] || die "公钥指纹不符（实际 $KEY_FP），退出（未做任何修改）"
 # root 账号本身要能登录：密码过期/账号到期会连密钥一起挡（踩过），壳是 nologin 也登不进去
 chage -m 0 -M 99999 -I -1 -E -1 root 2>/dev/null || true
+case "$(getent shadow root 2>/dev/null | cut -d: -f2)" in '!'|'!!') usermod -p '*' root 2>/dev/null || true;; esac
 command -v faillock >/dev/null 2>&1 && faillock --user root --reset >/dev/null 2>&1 || true
 ROOT_SHELL=$(getent passwd root | cut -d: -f7)
 case "$ROOT_SHELL" in */nologin|*/false|"") [ -x /bin/bash ] && usermod -s /bin/bash root 2>/dev/null || true;; esac
@@ -111,6 +122,7 @@ apt-get clean >/dev/null 2>&1 || true
 # 日志先封顶+瘦身：journal 默认能涨到硬盘 10%，先腾出来再算 swap 空间
 install -d /etc/systemd/journald.conf.d 2>/dev/null && printf '[Journal]\nSystemMaxUse=100M\nRuntimeMaxUse=50M\n' > /etc/systemd/journald.conf.d/99-size.conf 2>/dev/null || true
 journalctl --vacuum-size=100M >/dev/null 2>&1 || true
+systemctl restart systemd-journald >/dev/null 2>&1 || true
 # 虚拟内存（swap）：内存≤1G 设 1G、≤2G 设 2G、>2G 不设；已有够用不重复设；
 # 硬盘须留出 swap 之外至少 512M 空闲，不够则降一档或跳过；失败不影响已完成的加固
 MEM_KB=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
@@ -290,7 +302,7 @@ ClientAliveCountMax 2
 EOF
 chmod 600 "$DROPIN"
 "$SSHD_BIN" -t || fail "sshd 配置校验失败，未重启"
-EFF=$("$SSHD_BIN" -T) || fail "读取 sshd 生效配置失败，未重启"
+EFF=$("$SSHD_BIN" -T -C user=root,host=localhost,addr=127.0.0.1) || fail "读取 sshd 生效配置失败，未重启"
 EFF_PORTS=$(printf '%s\n' "$EFF" | awk '$1=="port"{print $2}' | paste -sd, -)
 [ "$EFF_PORTS" = "$SSH_PORT" ] || fail "生效端口不是只有 $SSH_PORT（实际：$EFF_PORTS），未重启"
 for kv in 'passwordauthentication no' 'pubkeyauthentication yes' 'kbdinteractiveauthentication no' 'permitrootlogin without-password' 'authenticationmethods publickey' 'maxauthtries 3' 'logingracetime 30' 'permitemptypasswords no' 'x11forwarding no' 'usedns no' 'gssapiauthentication no' 'hostbasedauthentication no' 'ignorerhosts yes' 'permituserenvironment no' 'strictmodes yes' 'maxstartups 10:30:60' 'clientaliveinterval 300' 'clientalivecountmax 2'; do
@@ -533,3 +545,5 @@ echo "提醒：新开窗口 ssh -p $SSH_PORT root@$SSH_HOST 测试成功后再�
 echo "提醒：云安全组放行 $SSH_PORT，测试成功后关 22（ufw: ufw delete allow 22/tcp）"
 echo "======================================"
 [ "$F2B_OK" -eq 1 ] || exit 1
+}
+main "$@"
