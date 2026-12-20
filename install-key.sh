@@ -183,12 +183,31 @@ disable_svc() {
   if systemctl disable --now "$1" >/dev/null 2>&1 && [ "$was" -eq 1 ]; then DISABLED_SVC="$DISABLED_SVC $1"; fi
 }
 for svc in unattended-upgrades apt-daily.timer apt-daily-upgrade.timer motd-news.timer man-db.timer \
-           qemu-guest-agent open-vm-tools spice-vdagentd cups cups-browsed bluetooth ModemManager avahi-daemon \
+           qemu-guest-agent open-vm-tools spice-vdagentd vboxadd vboxadd-service vboxadd-x11 cups cups-browsed bluetooth ModemManager avahi-daemon \
            rpcbind rpcbind.socket multipathd multipathd.socket iscsid iscsid.socket open-iscsi \
            packagekit fwupd fwupd-refresh.timer apport whoopsie kerneloops sysstat pollinate \
-           landscape-client ua-timer.timer esm-cache telnet.socket rlogin.socket rexec.socket rsh.socket tftp.socket xinetd inetd systemd-networkd-wait-online NetworkManager-wait-online; do
+           landscape-client ua-timer.timer esm-cache telnet.socket rlogin.socket rexec.socket rsh.socket tftp.socket xinetd inetd systemd-networkd-wait-online NetworkManager-wait-online \
+           accounts-daemon colord geoclue rtkit-daemon switcheroo-control power-profiles-daemon upower bolt pcscd pcscd.socket fprintd brltty espeakup udisks2 saned saned.socket \
+           popularity-contest.timer update-notifier-download.timer update-notifier-motd.timer plocate-updatedb.timer mlocate-updatedb.timer updatedb.timer apticron.timer \
+           debug-shell nscd unscd acct psacct atop atopacct; do
   disable_svc "$svc"
 done
+# 无无线网卡才关无线服务（有 WiFi 的机器不动）；wpa_supplicant 也可能管有线 802.1X，无无线时才安全
+if ! compgen -G '/sys/class/net/*/wireless' >/dev/null; then
+  for svc in wpa_supplicant iwd; do disable_svc "$svc"; done
+fi
+# 没用 RAID/LVM 才关对应监控（在用的不动，防阵列/卷出问题没人报）
+if ! grep -qE '^md[0-9]+ ' /proc/mdstat 2>/dev/null; then
+  for svc in mdmonitor mdadm; do disable_svc "$svc"; done
+fi
+if ! lsblk -no TYPE 2>/dev/null | grep -qx lvm; then
+  for svc in lvm2-monitor dm-event lvm2-lvmpolld.socket lvm2-lvmpolld; do disable_svc "$svc"; done
+fi
+# 虚拟机里关硬件类服务（温度/风扇/硬盘健康等由宿主机管，虚拟机里读不到真硬件）；物理机不动
+VIRT=$(systemd-detect-virt 2>/dev/null || true)
+if [ -n "$VIRT" ] && [ "$VIRT" != none ]; then
+  for svc in thermald tlp smartd smartmontools sensord lm-sensors fancontrol ipmievd mcelog rasdaemon; do disable_svc "$svc"; done
+fi
 # snapd 吃内存又自动更新：没装任何 snap 应用才关，装了应用的不动
 if command -v snap >/dev/null 2>&1; then
   SNAP_APPS=$(timeout 10 snap list 2>/dev/null | awk 'NR>1{print $1}' | grep -vE '^(core|core[0-9]+|bare|snapd|snap-store)$' || true)
